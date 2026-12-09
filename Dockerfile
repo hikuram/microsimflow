@@ -50,6 +50,10 @@ RUN micromamba install -y -n base -c conda-forge \
     porespy \
     streamlit \
     numba \
+    pip \
+    setuptools \
+    wheel \
+    cython \
     && micromamba clean --all --yes
 
 # Physically remove Matplotlib font cache and safely rebuild it using the standard method
@@ -74,9 +78,11 @@ RUN git clone https://github.com/hikuram/chfem.git /opt/chfem && \
 # Add compiled chfem executable to PATH
 ENV PATH="/opt/chfem/:${PATH}"
 
-# 4. Setup the PuMA tutorials
+# 4. Install the latest pumapy from source
 WORKDIR /workspace
-RUN git clone https://github.com/nasa/puma.git
+RUN git clone https://github.com/nasa/puma.git && \
+    micromamba run -n base python -m pip install \
+        --no-deps --no-build-isolation -e /workspace/puma
 
 # 5. Setup working environment
 WORKDIR /workspace
