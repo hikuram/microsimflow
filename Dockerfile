@@ -33,27 +33,27 @@ RUN mkdir -p $MAMBA_ROOT_PREFIX/bin && \
 RUN micromamba install -y -n base -c conda-forge \
     python=3.11 \
     cmake \
-    puma \
+    pip \
+    setuptools \
+    wheel \
+    "cython>=3.0.10" \
     jupyterlab \
     ipympl \
     ipyvtklink \
-    numpy \
-    scipy \
-    tifffile \
+    "numpy>=1.23" \
+    "scipy>=1.14" \
+    "scikit-image>=0.22" \
+    "tifffile>=2024.12.12" \
     tqdm \
     matplotlib \
     seaborn \
     plotly \
     pandas \
-    pyvista \
+    "pyvista>=0.40" \
     pillow \
     porespy \
     streamlit \
     numba \
-    pip \
-    setuptools \
-    wheel \
-    cython \
     && micromamba clean --all --yes
 
 # Physically remove Matplotlib font cache and safely rebuild it using the standard method
@@ -78,11 +78,14 @@ RUN git clone https://github.com/hikuram/chfem.git /opt/chfem && \
 # Add compiled chfem executable to PATH
 ENV PATH="/opt/chfem/:${PATH}"
 
-# 4. Install the latest pumapy from source
+# 4. Install PuMA from source and setup tutorials
 WORKDIR /workspace
-RUN git clone https://github.com/nasa/puma.git && \
+RUN git clone --branch main https://github.com/nasa/puma.git && \
     micromamba run -n base python -m pip install \
-        --no-deps --no-build-isolation -e /workspace/puma
+        --no-deps --no-build-isolation /workspace/puma
+
+# Verify PuMA installation
+RUN micromamba run -n base python -c "import pumapy; print(pumapy.__version__)"
 
 # 5. Setup working environment
 WORKDIR /workspace
