@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
+import json
 import os
+import re
 import subprocess
 import time
 import zipfile
@@ -22,6 +25,61 @@ CACHE_DIR_NAME = ".gui_preview_cache"
 PREVIEW_CACHE_MAX_BYTES = 512 * 1024 * 1024
 PREVIEW_CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 DOWNLOAD_DIR_NAME = ".gui_downloads"
+
+BASE_PHASE_COLORS: dict[int, str] = {
+    0: "#334155",  # Polymer A (Matrix)
+    1: "#3b82f6",  # Polymer B
+    2: "#14b8a6",  # Secondary Interface (Tunneling / Kapitza)
+    3: "#84cc16",  # Primary Interface (Direct Contact)
+}
+
+FILLER_PHASE_COLORS: list[str] = [
+    "#f97316",  # Filler 1 (ID 4)
+    "#eab308",  # Filler 2 (ID 5)
+    "#ec4899",  # Filler 3 (ID 6)
+    "#a855f7",  # Filler 4 (ID 7)
+    "#06b6d4",  # Filler 5 (ID 8)
+    "#ef4444",  # Filler 6 (ID 9)
+]
+
+CAMERA_PRESETS: dict[str, dict[str, dict[str, float]]] = {
+    "Isometric (Z up)": {
+        "eye": {"x": 1.55, "y": -1.55, "z": 1.25},
+        "up": {"x": 0.0, "y": 0.0, "z": 1.0},
+    },
+    "Top (XY)": {
+        "eye": {"x": 0.0, "y": -0.01, "z": 2.35},
+        "up": {"x": 0.0, "y": 1.0, "z": 0.0},
+    },
+    "Front (XZ)": {
+        "eye": {"x": 0.0, "y": -2.35, "z": 0.0},
+        "up": {"x": 0.0, "y": 0.0, "z": 1.0},
+    },
+    "Side (YZ)": {
+        "eye": {"x": 2.35, "y": 0.0, "z": 0.0},
+        "up": {"x": 0.0, "y": 0.0, "z": 1.0},
+    },
+}
+
+
+def get_phase_color(phase_id: int) -> str:
+    pid = int(phase_id)
+    if pid in BASE_PHASE_COLORS:
+        return BASE_PHASE_COLORS[pid]
+    return FILLER_PHASE_COLORS[(pid - 4) % len(FILLER_PHASE_COLORS)]
+
+
+def get_phase_label(phase_id: int) -> str:
+    pid = int(phase_id)
+    if pid == 0:
+        return "Polymer A (ID 0)"
+    if pid == 1:
+        return "Polymer B (ID 1)"
+    if pid == 2:
+        return "Secondary Inter (ID 2)"
+    if pid == 3:
+        return "Primary Inter (ID 3)"
+    return f"Filler {pid - 3} (ID {pid})"
 
 
 def resolve_project_path(path_like: str | os.PathLike[str]) -> Path:
@@ -64,7 +122,6 @@ def write_directory_zip_file(
     download_dir = ensure_project_dir(DOWNLOAD_DIR_NAME)
     zip_path = download_dir / output_filename
     temp_path = zip_path.with_suffix(".tmp")
-
     with zipfile.ZipFile(temp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(f"{directory.name}/", b"")
         for path in sorted(directory.rglob("*")):
@@ -72,9 +129,58 @@ def write_directory_zip_file(
                 continue
             arcname = Path(directory.name) / path.relative_to(directory)
             zf.write(path, arcname.as_posix())
-
     temp_path.replace(zip_path)
     return zip_path
+
+
+def build_model_bundle_zip_bytes(
+    step_stem_path: str | os.PathLike[str],
+    base_stem_path: str | os.PathLike[str] | None = None,
+) -> tuple[bytes, list[str]]:
+    """Bundle all generated artifacts for a single model step into an in-memory ZIP."""
+    step_stem = resolve_project_path(step_stem_path)
+    parent_dir = step_stem.parent
+    stem_name = step_stem.name
+
+    candidate_paths: list[Path] = []
+    if parent_dir.exists():
+        for suffix in (
+            ".raw",
+            ".nf",
+            ".vti",
+            ".pv",
+            ".arrow",
+            "_slice.png",
+            "_metrics.txt",
+        ):
+            p = parent_dir / f"{stem_name}{suffix}"
+            if p.exists() and p.is_file():
+                candidate_paths.append(p)
+
+        vtm_path = parent_dir / "vtm" / f"{stem_name}.vtm"
+        if vtm_path.exists() and vtm_path.is_file():
+            candidate_paths.append(vtm_path)
+
+    if base_stem_path is not None:
+        base_stem = resolve_project_path(base_stem_path)
+        for p in (
+            base_stem.parent / f"{base_stem.name}_build.log",
+            base_stem.parent / "vtm" / f"{base_stem.name}.pvd",
+        ):
+            if p.exists() and p.is_file() and p not in candidate_paths:
+                candidate_paths.append(p)
+
+    buf = io.BytesIO()
+    included: list[str] = []
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in candidate_paths:
+            try:
+                arcname = file_path.relative_to(parent_dir).as_posix()
+            except ValueError:
+                arcname = file_path.name
+            zf.write(file_path, arcname)
+            included.append(arcname)
+    return buf.getvalue(), included
 
 
 def render_output_downloads(csv_path: str) -> None:
@@ -123,8 +229,7 @@ def render_output_downloads(csv_path: str) -> None:
                     mime="application/zip",
                     icon=":material/folder_zip:",
                 )
-                st.caption("Use Prepare cache ZIP again after cache changes.")
-
+        st.caption("Use Prepare cache ZIP again after cache changes.")
 
 
 def _preview_cache_files() -> list[Path]:
@@ -271,6 +376,492 @@ def get_file_mtime_ns(path_like: str | os.PathLike[str]) -> int:
         return 0
 
 
+# =============================================================================
+# Voxel Loading, Quick Metrics, and Plotly 3D / 2D Visualization Engine
+# =============================================================================
+
+@st.cache_data(show_spinner=False, ttl="1h", max_entries=6)
+def load_raw_voxel_grid(
+    raw_path: str,
+    nz: int,
+    ny: int,
+    nx: int,
+    file_mtime_ns: int,
+) -> np.ndarray:
+    del file_mtime_ns
+    path = resolve_project_path(raw_path)
+    expected_size = int(nz) * int(ny) * int(nx)
+    actual_size = path.stat().st_size
+    if actual_size != expected_size:
+        raise ValueError(
+            f"RAW size mismatch: expected {expected_size} bytes, got {actual_size} bytes."
+        )
+    return np.fromfile(path, dtype=np.uint8).reshape((int(nz), int(ny), int(nx)))
+
+
+def summarize_grid_quick(final_grid: np.ndarray) -> dict[str, object]:
+    """Compute lightweight phase fractions and interface ratios directly from the grid."""
+    total_voxels = int(final_grid.size)
+    max_id = int(final_grid.max()) if total_voxels > 0 else 0
+    counts = np.bincount(final_grid.ravel(), minlength=max(5, max_id + 1))
+    present_phases = [int(pid) for pid in np.nonzero(counts)[0].tolist()]
+
+    filler_voxels = int(counts[4:].sum()) if len(counts) > 4 else 0
+    primary_voxels = int(counts[3]) if len(counts) > 3 else 0
+    secondary_voxels = int(counts[2]) if len(counts) > 2 else 0
+
+    phase_fractions = {
+        pid: (float(counts[pid]) / total_voxels if total_voxels > 0 else 0.0)
+        for pid in present_phases
+    }
+    return {
+        "total_voxels": total_voxels,
+        "present_phases": present_phases,
+        "phase_counts": {pid: int(counts[pid]) for pid in present_phases},
+        "phase_fractions": phase_fractions,
+        "polymer_a_fraction": float(counts[0]) / total_voxels if total_voxels else 0.0,
+        "polymer_b_fraction": float(counts[1]) / total_voxels if total_voxels else 0.0,
+        "secondary_interface_fraction": float(secondary_voxels) / total_voxels if total_voxels else 0.0,
+        "primary_interface_fraction": float(primary_voxels) / total_voxels if total_voxels else 0.0,
+        "filler_total_fraction": float(filler_voxels) / total_voxels if total_voxels else 0.0,
+        "contact_ratio": (float(primary_voxels) / filler_voxels) if filler_voxels > 0 else 0.0,
+        "tunneling_ratio": (float(secondary_voxels) / filler_voxels) if filler_voxels > 0 else 0.0,
+    }
+
+
+@st.cache_data(show_spinner=False, ttl="1h", max_entries=32)
+def _extract_phase_mesh_cached(
+    raw_path: str,
+    nz: int,
+    ny: int,
+    nx: int,
+    file_mtime_ns: int,
+    phase_id: int,
+    roi_bounds: tuple[int, int, int, int, int, int],
+    stride: int,
+    cap_boundaries: bool,
+    mesh_step: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Extract a cached triangle mesh for a single phase within an ROI and stride."""
+    final_grid = load_raw_voxel_grid(raw_path, nz, ny, nx, file_mtime_ns)
+    z0, z1, y0, y1, x0, x1 = roi_bounds
+    step = max(1, int(stride))
+    sub = final_grid[z0:z1:step, y0:y1:step, x0:x1:step]
+    mask = sub == int(phase_id)
+
+    if not np.any(mask):
+        return None
+    if not cap_boundaries and (mask.all() or min(mask.shape) < 2):
+        return None
+
+    m_step = max(1, int(mesh_step))
+    if cap_boundaries:
+        vol = np.pad(mask, pad_width=1, mode="constant", constant_values=False)
+        if min(vol.shape) <= m_step + 1:
+            m_step = 1
+        verts, faces, _, _ = marching_cubes(
+            vol.astype(np.float32), level=0.5, step_size=m_step
+        )
+        verts = verts - 1.0
+        max_idx = np.array(
+            [sub.shape[0] - 1, sub.shape[1] - 1, sub.shape[2] - 1],
+            dtype=np.float32,
+        )
+        verts = np.clip(verts, 0.0, np.maximum(max_idx, 0.0))
+    else:
+        if min(mask.shape) <= m_step + 1:
+            m_step = 1
+        verts, faces, _, _ = marching_cubes(
+            mask.astype(np.float32), level=0.5, step_size=m_step
+        )
+
+    # Map sub-grid coordinates back to full voxel space (Z, Y, X)
+    verts_world = np.empty_like(verts, dtype=np.float32)
+    verts_world[:, 0] = z0 + verts[:, 0] * step
+    verts_world[:, 1] = y0 + verts[:, 1] * step
+    verts_world[:, 2] = x0 + verts[:, 2] * step
+    return verts_world, faces.astype(np.int32, copy=False)
+
+
+def _make_box_wireframe_trace(
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    z0: float,
+    z1: float,
+    *,
+    name: str,
+    color: str = "#94a3b8",
+    width: float = 2.0,
+    dash: str = "solid",
+    showlegend: bool = False,
+) -> go.Scatter3d:
+    xs = [
+        x0, x1, x1, x0, x0, None,
+        x0, x1, x1, x0, x0, None,
+        x0, x0, None, x1, x1, None, x1, x1, None, x0, x0,
+    ]
+    ys = [
+        y0, y0, y1, y1, y0, None,
+        y0, y0, y1, y1, y0, None,
+        y0, y0, None, y0, y0, None, y1, y1, None, y1, y1,
+    ]
+    zs = [
+        z0, z0, z0, z0, z0, None,
+        z1, z1, z1, z1, z1, None,
+        z0, z1, None, z0, z1, None, z0, z1, None, z0, z1,
+    ]
+    return go.Scatter3d(
+        x=xs,
+        y=ys,
+        z=zs,
+        mode="lines",
+        line={"color": color, "width": width, "dash": dash},
+        name=name,
+        hoverinfo="skip",
+        showlegend=showlegend,
+    )
+
+
+def _make_slice_plane_traces(
+    axis: str,
+    slice_idx: int,
+    nz: int,
+    ny: int,
+    nx: int,
+) -> list[go.BaseTraceType]:
+    ax = axis.upper()
+    if ax == "Z":
+        z = float(slice_idx)
+        px = [0.0, float(nx), float(nx), 0.0]
+        py = [0.0, 0.0, float(ny), float(ny)]
+        pz = [z, z, z, z]
+    elif ax == "Y":
+        y = float(slice_idx)
+        px = [0.0, float(nx), float(nx), 0.0]
+        py = [y, y, y, y]
+        pz = [0.0, 0.0, float(nz), float(nz)]
+    else:  # X
+        x = float(slice_idx)
+        px = [x, x, x, x]
+        py = [0.0, float(ny), float(ny), 0.0]
+        pz = [0.0, 0.0, float(nz), float(nz)]
+
+    plane_mesh = go.Mesh3d(
+        x=px,
+        y=py,
+        z=pz,
+        i=[0, 0],
+        j=[1, 2],
+        k=[2, 3],
+        color="#38bdf8",
+        opacity=0.14,
+        name=f"Slice {ax}={slice_idx}",
+        hoverinfo="skip",
+        showlegend=False,
+    )
+    plane_outline = go.Scatter3d(
+        x=px + [px[0]],
+        y=py + [py[0]],
+        z=pz + [pz[0]],
+        mode="lines",
+        line={"color": "#0284c7", "width": 3},
+        name=f"Slice {ax}={slice_idx}",
+        hoverinfo="skip",
+        showlegend=True,
+    )
+    return [plane_mesh, plane_outline]
+
+
+def compute_preview_roi_and_stride(
+    nz: int,
+    ny: int,
+    nx: int,
+    *,
+    view_mode: str = "Full RVE",
+    max_render_dim: int = 100,
+    crop_size: int = 96,
+    crop_center_pct: tuple[float, float, float] = (50.0, 50.0, 50.0),
+) -> tuple[tuple[int, int, int, int, int, int], int]:
+    """Compute (z0, z1, y0, y1, x0, x1) ROI bounds and integer stride."""
+    if view_mode == "Detail Crop":
+        def _axis_window(dim: int, size: int, pct: float) -> tuple[int, int]:
+            w = max(4, min(dim, int(size)))
+            center = int(round((pct / 100.0) * (dim - 1)))
+            start = max(0, min(dim - w, center - w // 2))
+            return start, start + w
+
+        cz_pct, cy_pct, cx_pct = crop_center_pct
+        z0, z1 = _axis_window(nz, crop_size, cz_pct)
+        y0, y1 = _axis_window(ny, crop_size, cy_pct)
+        x0, x1 = _axis_window(nx, crop_size, cx_pct)
+        return (z0, z1, y0, y1, x0, x1), 1
+
+    max_dim = max(nz, ny, nx)
+    cap = max(24, int(max_render_dim))
+    stride = max(1, int(np.ceil(max_dim / cap)))
+    return (0, nz, 0, ny, 0, nx), stride
+
+
+def build_advanced_3d_figure(
+    raw_path: str,
+    nz: int,
+    ny: int,
+    nx: int,
+    file_mtime_ns: int,
+    *,
+    selected_phases: Iterable[int],
+    view_mode: str = "Full RVE",
+    max_render_dim: int = 100,
+    crop_size: int = 96,
+    crop_center_pct: tuple[float, float, float] = (50.0, 50.0, 50.0),
+    cap_boundaries: bool = True,
+    mesh_step: int = 1,
+    filler_opacity: float = 1.0,
+    interface_opacity: float = 0.65,
+    matrix_opacity: float = 0.25,
+    flatshading: bool = False,
+    show_rve_box: bool = True,
+    slice_overlay: tuple[str, int] | None = None,
+    camera_preset: str = "Isometric (Z up)",
+    height: int = 520,
+) -> tuple[go.Figure | None, dict[str, object]]:
+    """Build an interactive, multi-phase Plotly 3D figure with cached per-phase meshes."""
+    roi_bounds, stride = compute_preview_roi_and_stride(
+        nz,
+        ny,
+        nx,
+        view_mode=view_mode,
+        max_render_dim=max_render_dim,
+        crop_size=crop_size,
+        crop_center_pct=crop_center_pct,
+    )
+    z0, z1, y0, y1, x0, x1 = roi_bounds
+
+    # Render opaque phases first and translucent phases last to minimize WebGL sorting artifacts
+    ordered_phases = sorted(
+        {int(pid) for pid in selected_phases},
+        key=lambda pid: (0 if pid >= 4 else (1 if pid in (2, 3) else 2), pid),
+    )
+
+    traces: list[go.BaseTraceType] = []
+    total_vertices = 0
+    total_triangles = 0
+    rendered_phases: list[int] = []
+
+    for pid in ordered_phases:
+        mesh = _extract_phase_mesh_cached(
+            raw_path,
+            nz,
+            ny,
+            nx,
+            file_mtime_ns,
+            pid,
+            roi_bounds,
+            stride,
+            cap_boundaries,
+            mesh_step,
+        )
+        if mesh is None:
+            continue
+        verts_world, faces = mesh
+        if len(faces) == 0:
+            continue
+
+        if pid >= 4:
+            opacity = float(filler_opacity)
+        elif pid in (2, 3):
+            opacity = float(interface_opacity)
+        else:
+            opacity = float(matrix_opacity)
+
+        traces.append(
+            go.Mesh3d(
+                x=verts_world[:, 2],
+                y=verts_world[:, 1],
+                z=verts_world[:, 0],
+                i=faces[:, 0],
+                j=faces[:, 1],
+                k=faces[:, 2],
+                color=get_phase_color(pid),
+                opacity=opacity,
+                flatshading=bool(flatshading),
+                lighting={
+                    "ambient": 0.45,
+                    "diffuse": 0.80,
+                    "specular": 0.25,
+                    "roughness": 0.45,
+                    "fresnel": 0.15,
+                },
+                lightposition={
+                    "x": float(nx) * 1.5,
+                    "y": -float(ny),
+                    "z": float(nz) * 2.2,
+                },
+                name=get_phase_label(pid),
+                showlegend=True,
+                hovertemplate=(
+                    f"<b>{get_phase_label(pid)}</b><br>"
+                    "X: %{x:.1f}, Y: %{y:.1f}, Z: %{z:.1f}<extra></extra>"
+                ),
+            )
+        )
+        total_vertices += int(len(verts_world))
+        total_triangles += int(len(faces))
+        rendered_phases.append(pid)
+
+    stats: dict[str, object] = {
+        "roi_bounds": roi_bounds,
+        "stride": stride,
+        "mesh_step": int(mesh_step),
+        "vertices": total_vertices,
+        "triangles": total_triangles,
+        "rendered_phases": rendered_phases,
+    }
+
+    if not traces:
+        return None, stats
+
+    if show_rve_box:
+        traces.append(
+            _make_box_wireframe_trace(
+                0.0,
+                float(nx),
+                0.0,
+                float(ny),
+                0.0,
+                float(nz),
+                name="RVE Bounds",
+                color="#94a3b8",
+                width=2.0,
+                dash="solid",
+                showlegend=False,
+            )
+        )
+        if view_mode == "Detail Crop" and (
+            (z0, z1, y0, y1, x0, x1) != (0, nz, 0, ny, 0, nx)
+        ):
+            traces.append(
+                _make_box_wireframe_trace(
+                    float(x0),
+                    float(x1),
+                    float(y0),
+                    float(y1),
+                    float(z0),
+                    float(z1),
+                    name="Crop ROI",
+                    color="#f59e0b",
+                    width=2.5,
+                    dash="dash",
+                    showlegend=True,
+                )
+            )
+
+    if slice_overlay is not None:
+        sl_axis, sl_idx = slice_overlay
+        traces.extend(_make_slice_plane_traces(sl_axis, int(sl_idx), nz, ny, nx))
+
+    camera = CAMERA_PRESETS.get(camera_preset, CAMERA_PRESETS["Isometric (Z up)"])
+    x_range = [0.0, float(nx)] if show_rve_box else [float(x0), float(x1)]
+    y_range = [0.0, float(ny)] if show_rve_box else [float(y0), float(y1)]
+    z_range = [0.0, float(nz)] if show_rve_box else [float(z0), float(z1)]
+
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        scene={
+            "aspectmode": "data",
+            "xaxis": {"range": x_range, "title": "X (vx)", "showbackground": False},
+            "yaxis": {"range": y_range, "title": "Y (vx)", "showbackground": False},
+            "zaxis": {"range": z_range, "title": "Z (vx)", "showbackground": False},
+            "camera": camera,
+        },
+        uirevision=camera_preset,
+        margin={"l": 0, "r": 0, "b": 0, "t": 10},
+        height=height,
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.01,
+            "xanchor": "left",
+            "x": 0.0,
+        },
+    )
+    return fig, stats
+
+
+def build_2d_slice_figure(
+    final_grid: np.ndarray,
+    axis: str = "Z",
+    slice_idx: int | None = None,
+    *,
+    height: int = 520,
+) -> go.Figure:
+    """Build a discrete-colored 2D slice figure along Z (XY), Y (XZ), or X (YZ)."""
+    nz, ny, nx = final_grid.shape
+    ax = axis.upper()
+    if ax == "Z":
+        idx = nz // 2 if slice_idx is None else max(0, min(nz - 1, int(slice_idx)))
+        slice_2d = final_grid[idx, :, :]
+        x_title, y_title = "X (vx)", "Y (vx)"
+    elif ax == "Y":
+        idx = ny // 2 if slice_idx is None else max(0, min(ny - 1, int(slice_idx)))
+        slice_2d = final_grid[:, idx, :]
+        x_title, y_title = "X (vx)", "Z (vx)"
+    else:  # X
+        idx = nx // 2 if slice_idx is None else max(0, min(nx - 1, int(slice_idx)))
+        slice_2d = final_grid[:, :, idx]
+        x_title, y_title = "Y (vx)", "Z (vx)"
+
+    max_phase = max(4, int(final_grid.max()))
+    n_bins = max_phase + 1
+    colorscale: list[list[object]] = []
+    for pid in range(n_bins):
+        lo = pid / n_bins
+        hi = (pid + 1) / n_bins
+        c = get_phase_color(pid)
+        colorscale.append([lo, c])
+        colorscale.append([hi, c])
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=slice_2d,
+            colorscale=colorscale,
+            zmin=-0.5,
+            zmax=max_phase + 0.5,
+            showscale=False,
+            hovertemplate=(
+                f"{x_title}: %{{x}}<br>"
+                f"{y_title}: %{{y}}<br>"
+                "Phase ID: %{z}<extra></extra>"
+            ),
+        )
+    )
+    fig.update_layout(
+        xaxis={"title": x_title, "constrain": "domain"},
+        yaxis={"title": y_title, "scaleanchor": "x", "scaleratio": 1},
+        margin={"l": 10, "r": 10, "b": 10, "t": 10},
+        height=height,
+    )
+    return fig
+
+
+def render_phase_legend_html(phase_ids: Iterable[int]) -> str:
+    """Build compact inline HTML color badges for the phases present in a grid."""
+    chips: list[str] = []
+    for pid in sorted({int(p) for p in phase_ids}):
+        color = get_phase_color(pid)
+        label = get_phase_label(pid)
+        chips.append(
+            f'<span style="display:inline-flex;align-items:center;gap:6px;'
+            f'margin-right:12px;margin-bottom:4px;font-size:0.85rem;">'
+            f'<span style="display:inline-block;width:12px;height:12px;'
+            f'border-radius:3px;background:{color};border:1px solid rgba(128,128,128,0.4);">'
+            f"</span>{label}</span>"
+        )
+    return '<div style="display:flex;flex-wrap:wrap;align-items:center;">' + "".join(chips) + "</div>"
+
+
 @st.cache_data(show_spinner=False, ttl="1h", max_entries=4)
 def load_and_generate_3d_figure(
     raw_path: str,
@@ -280,72 +871,35 @@ def load_and_generate_3d_figure(
     file_mtime_ns: int,
     max_preview_dim: int = 100,
 ) -> tuple[go.Figure | None, np.ndarray]:
-    path = resolve_project_path(raw_path)
-    expected_size = int(nz) * int(ny) * int(nx)
-    actual_size = path.stat().st_size
-    if actual_size != expected_size:
-        raise ValueError(
-            f"RAW size mismatch: expected {expected_size} bytes, got {actual_size} bytes."
-        )
-
-    final_grid = np.fromfile(path, dtype=np.uint8).reshape((nz, ny, nx))
-    pixz = min(nz, max_preview_dim)
-    pixy = min(ny, max_preview_dim)
-    pixx = min(nx, max_preview_dim)
-    preview_grid = final_grid[:pixz, :pixy, :pixx]
-
-    traces: list[go.Mesh3d] = []
-    colors = ["#ff7f0e", "#1f77b4", "#2ca02c", "#d62728", "#9467bd"]
-    filler_ids = np.unique(preview_grid)
-    filler_ids = filler_ids[filler_ids >= 4]
-
-    for i, filler_id in enumerate(filler_ids):
-        mask = (preview_grid == filler_id).astype(float)
-        if not np.any(mask) or mask.min() == mask.max():
-            continue
-        verts, faces, _, _ = marching_cubes(mask, level=0.5)
-        traces.append(
-            go.Mesh3d(
-                x=verts[:, 2],
-                y=verts[:, 1],
-                z=verts[:, 0],
-                i=faces[:, 0],
-                j=faces[:, 1],
-                k=faces[:, 2],
-                color=colors[i % len(colors)],
-                opacity=0.72,
-                flatshading=False,
-                lighting={
-                    "ambient": 0.4,
-                    "diffuse": 0.8,
-                    "specular": 0.3,
-                    "roughness": 0.4,
-                },
-                lightposition={"x": pixx, "y": pixy, "z": pixz * 2},
-                name=f"phase {int(filler_id)}",
-            )
-        )
-
-    if not traces:
+    """Legacy-compatible helper used by streamlit_importer.py."""
+    final_grid = load_raw_voxel_grid(raw_path, nz, ny, nx, file_mtime_ns)
+    unique_ids = np.unique(final_grid)
+    filler_ids = [int(pid) for pid in unique_ids if int(pid) >= 4]
+    if not filler_ids:
         return None, final_grid
 
-    fig = go.Figure(data=traces)
-    fig.update_layout(
-        scene={
-            "aspectmode": "data",
-            "xaxis": {"range": [0, pixx], "title": "X"},
-            "yaxis": {"range": [0, pixy], "title": "Y"},
-            "zaxis": {"range": [0, pixz], "title": "Z"},
-        },
-        margin={"l": 0, "r": 0, "b": 0, "t": 0},
+    fig, _ = build_advanced_3d_figure(
+        raw_path,
+        nz,
+        ny,
+        nx,
+        file_mtime_ns,
+        selected_phases=filler_ids,
+        view_mode="Detail Crop" if max(nz, ny, nx) > max_preview_dim else "Full RVE",
+        max_render_dim=max_preview_dim,
+        crop_size=max_preview_dim,
+        crop_center_pct=(50.0, 50.0, 50.0),
+        cap_boundaries=True,
+        filler_opacity=1.0,
+        show_rve_box=True,
         height=450,
-        legend={"orientation": "h"},
     )
     return fig, final_grid
 
 
 @st.cache_data(show_spinner=False, ttl="5m", max_entries=8)
 def load_csv_log(csv_path: str, file_mtime_ns: int) -> pd.DataFrame:
+    del file_mtime_ns
     path = resolve_project_path(csv_path)
     if not path.exists():
         return pd.DataFrame()
@@ -372,19 +926,18 @@ def render_interactive_explorer(df: pd.DataFrame) -> None:
     st.caption("Select axes to explore the relationships between structure and properties.")
 
     numeric_cols = df.select_dtypes(include=["number"]).columns.tolist()
-    
-    # Pick categorical columns with fewer than 20 unique values for color coding
+    if len(numeric_cols) < 2:
+        st.info("At least two numeric columns are needed for the scatter explorer.")
+        return
+
     categorical_cols = df.select_dtypes(exclude=["number"]).columns.tolist()
     color_candidates = [c for c in categorical_cols if df[c].nunique() < 20]
     color_options = ["None"] + color_candidates
 
-    # Smart defaults for physical properties vs structure metrics
     default_x = numeric_cols.index("Filler_Frac") if "Filler_Frac" in numeric_cols else 0
-    default_y = numeric_cols.index("Connectivity_Ratio") if "Connectivity_Ratio" in numeric_cols else min(1, len(numeric_cols)-1)
+    default_y = numeric_cols.index("Connectivity_Ratio") if "Connectivity_Ratio" in numeric_cols else min(1, len(numeric_cols) - 1)
 
-    # Use max 3 columns for a clean look
     col_x, col_y, col_color = st.columns(3)
-    
     x_axis = col_x.selectbox("X-axis", options=numeric_cols, index=default_x)
     y_axis = col_y.selectbox("Y-axis", options=numeric_cols, index=default_y)
     color_by = col_color.selectbox("Color by", options=color_options, index=0)
@@ -393,7 +946,6 @@ def render_interactive_explorer(df: pd.DataFrame) -> None:
     if color_by != "None":
         chart_kwargs["color"] = color_by
 
-    # Streamlit native chart (no use_container_width required, expands natively)
     st.scatter_chart(df, **chart_kwargs)
 
 
@@ -401,7 +953,6 @@ def render_csv_dashboard(csv_path: str, *, html_out: str | None = None) -> None:
     """Main rendering function for the unified dashboard."""
     path = resolve_project_path(csv_path)
     st.caption(f"CSV log path: `{display_project_path(path)}`")
-    
     if not path.exists():
         st.info(
             "No CSV log found yet. Run at least one workflow step first.",
@@ -414,7 +965,6 @@ def render_csv_dashboard(csv_path: str, *, html_out: str | None = None) -> None:
         st.warning("The CSV log is empty.", icon=":material/warning:")
         return
 
-    # Keep top-level overview metrics
     with st.container(horizontal=True):
         st.metric("Rows", f"{len(df):,}", border=True)
         st.metric("Columns", f"{len(df.columns):,}", border=True)
@@ -423,17 +973,14 @@ def render_csv_dashboard(csv_path: str, *, html_out: str | None = None) -> None:
         if "Basename" in df.columns:
             st.metric("Models", f"{df['Basename'].nunique():,}", border=True)
 
-    st.write("") # Lightweight spacing
+    st.write("")
 
-    # --- 1. HTML Report Actions (Side-by-side buttons) ---
     if html_out:
         st.markdown("#### :material/description: HTML Report")
         html_path = resolve_project_path(html_out)
-        
         with st.container(horizontal=True):
             if html_path.exists():
                 html_data = html_path.read_text(encoding="utf-8")
-                
                 st.download_button(
                     "Download HTML",
                     data=html_data,
@@ -441,19 +988,16 @@ def render_csv_dashboard(csv_path: str, *, html_out: str | None = None) -> None:
                     mime="text/html",
                     icon=":material/download:",
                 )
-                
                 if st.button("Preview in Dialog", icon=":material/visibility:"):
                     show_html_report_dialog(html_data)
             else:
                 st.caption("Generate the HTML report first to download or preview.")
-                
-        st.write("") # Lightweight spacing
+        st.write("")
 
-    # --- 2. Interactive Explorer ---
     render_interactive_explorer(df)
-    st.write("") # Lightweight spacing
 
-    # --- 3. Raw Data Table ---
+    st.write("")
+
     st.markdown("#### :material/table: Raw Data")
     st.dataframe(df, hide_index=True)
 
@@ -482,17 +1026,30 @@ def safe_base_from_final_raw(raw_path: str) -> str:
 
 
 def read_grid_shape(nf_path: str | None, fallback_grid: int) -> tuple[int, int, int]:
+    """Read grid dimensions (nz, ny, nx) from either JSON _meta.nf or chfem .nf."""
     if nf_path:
         path = resolve_project_path(nf_path)
         if path.exists():
             try:
-                import json
-
-                with path.open("r", encoding="utf-8") as file:
-                    meta = json.load(file)
-                grid_size = meta.get("grid_size")
-                if isinstance(grid_size, list) and len(grid_size) == 3:
-                    return tuple(int(x) for x in grid_size)  # type: ignore[return-value]
+                text = path.read_text(encoding="utf-8")
+                stripped = text.lstrip()
+                if stripped.startswith("{"):
+                    meta = json.loads(text)
+                    grid_size = meta.get("grid_size")
+                    if isinstance(grid_size, list) and len(grid_size) == 3:
+                        return tuple(int(x) for x in grid_size)  # type: ignore[return-value]
+                else:
+                    match = re.search(
+                        r"%image_dimensions\s+(\d+)\s+(\d+)\s+(\d+)",
+                        text,
+                    )
+                    if match:
+                        nx, ny, nz = (
+                            int(match.group(1)),
+                            int(match.group(2)),
+                            int(match.group(3)),
+                        )
+                        return (nz, ny, nx)
             except Exception:
                 pass
     fallback = int(fallback_grid)
