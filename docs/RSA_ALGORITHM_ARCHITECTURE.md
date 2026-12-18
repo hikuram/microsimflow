@@ -83,15 +83,16 @@ Once placement is complete, the bitwise data is decoded to construct physical in
 
 ### Robust Anchored Cleanup
 
-To stabilize solvers, a 3-stage anchored cleanup is applied. Unlike standard morphological filters, this logic treats **Fillers as anchors** to prevent the erosion of valid 1-voxel bridges: 
+To stabilize solvers while respecting mode-specific contact physics, cleanup treats **Fillers as anchors** so valid 1-voxel bridges are not eroded:
 
-1. **Sliver Fill:** 1-voxel polymer gaps trapped between filler and interface are converted to interface. 
-2. **Anchored Spike Removal:** Removes burrs with $< 2$ neighbors, where neighbors include both interface and filler voxels. 
-3. **Anchored Island Cleanup:** Eliminates floating interface voxels not connected to any network. 
+* **Electrical / Mechanics / Permeability Modes:**
+  1. **Sliver Fill (Secondary Interface, ID: 2):** 1-voxel polymer gaps sandwiched face-to-face between a secondary interface and a higher-ID phase are converted to secondary interface.
+  2. **Anchored Spike Removal (Primary Interface, ID: 3):** Removes burrs with fewer than `spike_min_neighbors` 6-neighbors (counting both primary interface and filler voxels as anchors).
+  3. **Anchored Island Cleanup (Primary Interface, ID: 3):** Eliminates floating primary interface voxels; removed voxels are reverted to the underlying background polymer phase (`tpms_grid`).
 
-
-**Self-Healing Interfaces (Thermal Mode):** 
-If the cleanup pipeline deletes a primary interface voxel, it creates a void in the conduction path. To prevent this, the Thermal mode utilizes a `Majority Filler Vote` (`np.argmax` over 6-neighbors) to intelligently reassign the deleted interface voxel to the most dominant adjacent filler ID.
+* **Thermal Mode (Contact Penalty Preservation):**
+  * **Primary Interface (ID: 3):** To strictly preserve direct contact thermal resistance penalties, primary contact voxels (`Bit 7` + PBC-aware EDT $\le 1.5$) are retained as-is without cleanup or filler reassignment.
+  * **Secondary Interface (ID: 2):** Applies **Anchored Spike Removal** and **Anchored Island Cleanup** only; **Sliver Fill is intentionally not applied** so trapped low-conductivity matrix voxels remain as thermal resistance.
 
 
 **PBC-Aware Distance Transform:**
@@ -183,22 +184,21 @@ graph TD
         I1{Physics Mode?}:::decision
         
         I1 -- Thermal --> I2["Extract overlap Bit 128"]:::process
-        I2 --> I3["PBC-Aware EDT<br/>(Primary: d <= 1.5)"]:::process
+        I2 --> I3["PBC-Aware EDT<br/>(Primary: d <= 1.5, Preserved As-Is)"]:::process
         I3 --> I3a["Secondary:<br/>n_thin >= 1 & n_thick >= 2"]:::highlight
+        I3a --> I_Clean_T["Anchored Cleanup on Secondary Only<br/>(No Sliver Fill / No Primary Reassignment)"]:::highlight
         
-        I1 -- Electrical / Mechanics --> I5["Decode Bitwise Counters"]:::process
+        I1 -- Electrical / Mechanics / Permeability --> I5["Decode Bitwise Counters"]:::process
         I5 --> I6["Primary: n_thin >= 2<br/>or Dilated Bit 128"]:::highlight
         I6 --> I7["Secondary:<br/>n_thin == 1 & n_thick >= 2"]:::highlight
-        
-        I3a --> I_Clean["Anchored Cleanup<br/>(Bridges protected by Fillers)"]:::highlight
-        I7 --> I_Clean
-        I_Clean --> I_Heal["Majority Filler Vote<br/>(Thermal Path Healing)"]:::process
+        I7 --> I_Clean_E["Sliver Fill (Secondary) &<br/>Anchored Cleanup (Primary -> Matrix)"]:::highlight
     end
 
     D4 --> I1
     DC --> I1
     D1 -- No --> I1
-    I_Heal --> Ph5
+    I_Clean_T --> Ph5
+    I_Clean_E --> Ph5
 
     %% ================= Phase 5 =================
     subgraph Ph5 [Phase 5: Structure Analysis]
