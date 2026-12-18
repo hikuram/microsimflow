@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import os
 import sys
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
@@ -67,17 +68,19 @@ DEFAULT_FILLER_PROP_BY_MODE = {
 }
 
 SUGGESTED_PARAMS_BY_TYPE = {
-    "rigidfiber": ["length", "radius", "mean_dir", "kappa", "protrusion_coef", "prop"],
-    "flexfiber": ["length", "radius", "max_bend_deg", "max_total_bends", "protrusion_coef", "prop"],
-    "flake": ["radius", "thickness", "mean_dir", "kappa", "protrusion_coef", "prop"],
-    "sphere": ["radius", "protrusion_coef", "prop"],
-    "irregfiber": ["length", "shape", "radius", "ratio", "mean_dir", "kappa", "protrusion_coef", "prop"],
-    "agglomerate": ["num_fibers", "length", "radius", "max_bend_deg", "protrusion_coef", "prop"],
-    "staggered": ["radius", "layer_thickness", "min_layers", "max_layers", "max_offset_pct", "mean_dir", "kappa", "protrusion_coef", "prop"],
+    "rigidfiber": ["length", "radius", "mean_dir", "kappa", "protrusion_coef", "attraction_retries", "target_phase", "prop"],
+    "flexfiber": ["length", "radius", "max_bend_deg", "max_total_bends", "protrusion_coef", "attraction_retries", "target_phase", "prop"],
+    "flake": ["radius", "thickness", "mean_dir", "kappa", "protrusion_coef", "attraction_retries", "target_phase", "prop"],
+    "sphere": ["radius", "protrusion_coef", "attraction_retries", "target_phase", "prop"],
+    "irregfiber": ["length", "shape", "radius", "ratio", "mean_dir", "kappa", "protrusion_coef", "attraction_retries", "target_phase", "prop"],
+    "agglomerate": ["num_fibers", "length", "radius", "max_bend_deg", "max_total_bends", "protrusion_coef", "attraction_retries", "target_phase", "prop"],
+    "staggered": ["radius", "layer_thickness", "min_layers", "max_layers", "max_offset_pct", "mean_dir", "kappa", "protrusion_coef", "attraction_retries", "target_phase", "prop"],
 }
 
 PARAM_DEFAULT_FALLBACKS = {
     "protrusion_coef": "0.0025",
+    "attraction_retries": "0",
+    "target_phase": "A",
 }
 
 def stage_key(stage_id: int, name: str) -> str:
@@ -364,9 +367,23 @@ def render_queue_metrics(queue_df: pd.DataFrame) -> None:
         st.metric("Errors", f"{errors:,}", border=True)
 
 
+def build_step_cache_base(
+    base_name: str,
+    recipe: str,
+    seed: int,
+    grid_size: int,
+    base_rotation: int,
+    stretch_axis: str,
+) -> str:
+    """Build a stretch-independent cache basename so grouped deformations share one RSA placement."""
+    hash_text = f"{recipe}_{int(seed)}_{int(grid_size)}_{int(base_rotation)}_{stretch_axis}"
+    hash_str = hashlib.md5(hash_text.encode()).hexdigest()[:8]
+    return os.path.join(CACHE_DIR_NAME, f"{base_name}_{hash_str}")
+
+
 def run_cli_for_step(
     recipe: str,
-    stretch: float,
+    stretch: float | Sequence[float],
     seed: int,
     target_basename: str,
     *,
@@ -453,7 +470,11 @@ def run_cli_for_step(
         "--fine_ledger_cap",
         str(fine_ledger_cap),
         "--stretch_ratios",
-        str(stretch),
+        *(
+            [str(float(s)) for s in stretch]
+            if isinstance(stretch, Sequence) and not isinstance(stretch, (str, bytes))
+            else [str(float(stretch))]
+        ),
     ]
     if seed >= 0:
         cmd.extend(["--seed", str(seed)])
@@ -905,16 +926,15 @@ def render_builder() -> None:
                             icon=":material/play_arrow:",
                         ):
                             row = st.session_state.recipe_queue.iloc[target_idx]
-                            hash_text = (
-                                f"{row['Recipe']}_{row['Stretch']}_"
-                                f"{row['Seed']}_{grid_size}_{base_rotation}_{stretch_axis}"
-                            )
-                            hash_str = hashlib.md5(hash_text.encode()).hexdigest()[:8]
                             enforce_preview_cache_limits()
                             ensure_project_dir(CACHE_DIR_NAME)
-                            out_base = os.path.join(
-                                CACHE_DIR_NAME,
-                                f"{base_name}_{hash_str}",
+                            out_base = build_step_cache_base(
+                                base_name,
+                                str(row["Recipe"]),
+                                int(row["Seed"]),
+                                int(grid_size),
+                                int(base_rotation),
+                                stretch_axis,
                             )
                             st.session_state.recipe_queue.at[target_idx, "Status"] = (
                                 STATUS_RUNNING
@@ -972,33 +992,52 @@ def render_builder() -> None:
                             type="secondary",
                             icon=":material/fast_forward:",
                         ):
+                            # Group pending steps by (Recipe, Seed) to reuse one RSA placement across stretch ratios
+                            grouped_pending: list[dict[str, object]] = []
+                            group_lookup: dict[tuple[str, int], dict[str, object]] = {}
                             for idx, row in st.session_state.recipe_queue.iterrows():
                                 if row["Status"] == STATUS_COMPLETED:
                                     continue
-                                st.session_state.recipe_queue.at[idx, "Status"] = (
-                                    STATUS_RUNNING
-                                )
+                                key = (str(row["Recipe"]), int(row["Seed"]))
+                                if key not in group_lookup:
+                                    entry = {
+                                        "recipe": key[0],
+                                        "seed": key[1],
+                                        "indices": [],
+                                        "stretches": [],
+                                    }
+                                    group_lookup[key] = entry
+                                    grouped_pending.append(entry)
+                                entry = group_lookup[key]
+                                entry["indices"].append(idx)
+                                stretch_val = float(row["Stretch"])
+                                if stretch_val not in entry["stretches"]:
+                                    entry["stretches"].append(stretch_val)
+
+                            for group in grouped_pending:
+                                indices = group["indices"]
+                                for idx in indices:
+                                    st.session_state.recipe_queue.at[idx, "Status"] = (
+                                        STATUS_RUNNING
+                                    )
                                 queue_placeholder.dataframe(
                                     st.session_state.recipe_queue,
                                     hide_index=True,
                                 )
-                                hash_text = (
-                                    f"{row['Recipe']}_{row['Stretch']}_"
-                                    f"{row['Seed']}_{grid_size}_{base_rotation}_{stretch_axis}"
-                                )
-                                hash_str = hashlib.md5(
-                                    hash_text.encode()
-                                ).hexdigest()[:8]
                                 enforce_preview_cache_limits()
                                 ensure_project_dir(CACHE_DIR_NAME)
-                                out_base = os.path.join(
-                                    CACHE_DIR_NAME,
-                                    f"{base_name}_{hash_str}",
+                                out_base = build_step_cache_base(
+                                    base_name,
+                                    str(group["recipe"]),
+                                    int(group["seed"]),
+                                    int(grid_size),
+                                    int(base_rotation),
+                                    stretch_axis,
                                 )
                                 res = run_cli_for_step(
-                                    row["Recipe"],
-                                    float(row["Stretch"]),
-                                    int(row["Seed"]),
+                                    str(group["recipe"]),
+                                    group["stretches"],
+                                    int(group["seed"]),
                                     out_base,
                                     grid_size=int(grid_size),
                                     voxel_size=float(voxel_size),
@@ -1028,14 +1067,17 @@ def render_builder() -> None:
                                     skip_structure_metrics=bool(skip_structure_metrics),
                                     advanced_metrics=bool(advanced_metrics),
                                 )
-                                st.session_state.execution_logs[idx] = clean_console_log(
-                                    res.stdout
-                                )
-                                st.session_state.recipe_queue.at[idx, "Status"] = (
+                                cleaned_log = clean_console_log(res.stdout)
+                                final_status = (
                                     STATUS_COMPLETED
                                     if res.returncode == 0
                                     else STATUS_ERROR
                                 )
+                                for idx in indices:
+                                    st.session_state.execution_logs[idx] = cleaned_log
+                                    st.session_state.recipe_queue.at[idx, "Status"] = (
+                                        final_status
+                                    )
                                 if res.returncode != 0:
                                     break
                             queue_placeholder.empty()
@@ -1072,16 +1114,18 @@ def render_builder() -> None:
                     return
 
                 stretch = float(row["Stretch"])
-                
-                hash_text = f"{row['Recipe']}_{stretch}_{row['Seed']}_{grid_size}_{base_rotation}_{stretch_axis}"
-                hash_str = hashlib.md5(hash_text.encode()).hexdigest()[:8]
-                
+
                 enforce_preview_cache_limits()
                 ensure_project_dir(CACHE_DIR_NAME)
-                raw_file = os.path.join(
-                    CACHE_DIR_NAME,
-                    f"{base_name}_{hash_str}_L{stretch:.2f}.raw",
+                out_base = build_step_cache_base(
+                    base_name,
+                    str(row["Recipe"]),
+                    int(row["Seed"]),
+                    int(grid_size),
+                    int(base_rotation),
+                    stretch_axis,
                 )
+                raw_file = f"{out_base}_L{stretch:.2f}.raw"
                 raw_path = resolve_project_path(raw_file)
 
                 with st.container(border=True):

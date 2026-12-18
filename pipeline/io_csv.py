@@ -72,21 +72,6 @@ STRUCTURE_METRIC_COLUMNS = [
 def structure_metrics_to_csv_fields(metrics):
     """Format structure metrics for stable CSV output."""
     fields = {
-        # Using .get() for backwards compatibility and safety
-        "Contact_Ratio": f"{metrics.get('contact_ratio', 0.0):.4f}",
-        "Tunneling_Ratio": f"{metrics.get('tunneling_ratio', 0.0):.4f}",
-        "Connectivity_Ratio": f"{metrics.get('connectivity_ratio', 0.0):.4f}",
-        "N_Contact_Voxels": str(metrics.get('n_contact_voxels', 0)),
-        "N_Tunnel_Voxels": str(metrics.get('n_tunnel_voxels', 0)),
-        "N_Filler_Voxels": str(metrics.get('n_filler_voxels', 0)),
-        "N_Conductive_Candidate_Voxels": str(metrics.get('n_conductive_candidate_voxels', 0)),
-        "N_Largest_Cluster_Voxels": str(metrics.get('n_largest_cluster_voxels', 0)),
-        "N_Conductive_Clusters": str(metrics.get('n_conductive_clusters', 0)),
-    }
-    
-def structure_metrics_to_csv_fields(metrics):
-    """Format structure metrics for stable CSV output."""
-    fields = {
         "Contact_Ratio": f"{metrics.get('contact_ratio', 0.0):.4f}",
         "Tunneling_Ratio": f"{metrics.get('tunneling_ratio', 0.0):.4f}",
         "Connectivity_Ratio": f"{metrics.get('connectivity_ratio', 0.0):.4f}",

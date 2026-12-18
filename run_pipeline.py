@@ -49,6 +49,30 @@ from pipeline.viz_export import (
     update_pvd_file,
 )
 
+def parse_mean_dir(raw_value):
+    """Parse mean_dir as an axis name (X/Y/Z with optional sign) or raw (Z,Y,X) vector."""
+    key = str(raw_value).strip().upper()
+    axis_map = {
+        "X": [0.0, 0.0, 1.0],
+        "+X": [0.0, 0.0, 1.0],
+        "-X": [0.0, 0.0, -1.0],
+        "Y": [0.0, 1.0, 0.0],
+        "+Y": [0.0, 1.0, 0.0],
+        "-Y": [0.0, -1.0, 0.0],
+        "Z": [1.0, 0.0, 0.0],
+        "+Z": [1.0, 0.0, 0.0],
+        "-Z": [-1.0, 0.0, 0.0],
+    }
+    if key in axis_map:
+        return axis_map[key]
+    parts = [float(x) for x in str(raw_value).split(",")]
+    if len(parts) != 3:
+        raise ValueError(
+            f"Invalid mean_dir '{raw_value}'. Use an axis name (X, Y, Z) or 3 comma-separated floats."
+        )
+    return parts
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="microsimflow: A workflow for 3D microstructure generation and property homogenization.",
@@ -70,15 +94,20 @@ def parse_args():
     recipe_help = """Recipe for filler placement (required for new build).
 Format: type:volume_fraction:param1=val1:param2=val2...
 Available types and common parameters:
-  - flake        : radius, thickness
+  - flake        : radius, thickness, mean_dir, kappa
   - sphere       : radius
-  - rigidfiber   : length, radius
+  - rigidfiber   : length, radius, mean_dir, kappa
+  - irregfiber   : length, shape (bean|ellipse|c-shape), radius, ratio, mean_dir, kappa
   - flexfiber    : length, radius, max_bend_deg, max_total_bends
   - agglomerate  : num_fibers, length, radius, max_bend_deg, max_total_bends
-  - staggered    : radius, layer_thickness, min_layers, max_layers, max_offset_pct
-Optional param: 'prop=X' to override the physical property for this specific filler.
-Optional param: 'attraction_retries=N' to enable aggregation bias (default: 0).
-Example: --recipe "rigidfiber:0.05:length=60:radius=2:prop=500.0:attraction_retries=10" "flake:0.02:radius=15:thickness=2"
+  - staggered    : radius, layer_thickness, min_layers, max_layers, max_offset_pct, mean_dir, kappa
+Optional params:
+  - 'prop=X'               : override the physical property for this specific filler.
+  - 'protrusion_coef=C'    : protrusion tolerance coefficient into non-target phase (default: 0.0025).
+  - 'attraction_retries=N' : enable aggregation bias in Hard-Core mode (default: 0).
+  - 'target_phase=P'       : matrix phase to place fillers into: A (default), B, or any.
+  - 'mean_dir=V'           : orientation axis as axis name (X, Y, Z, -X, -Y, -Z) or raw (Z,Y,X) vector (e.g., 0,0,1).
+Example: --recipe "rigidfiber:0.05:length=60:radius=2:mean_dir=X:kappa=20:target_phase=A:prop=500.0" "flake:0.02:radius=15:thickness=2:target_phase=B"
 """
     group.add_argument("--recipe", nargs='+', help=recipe_help)
     parser.add_argument("--basename", type=str, default="model", help="Base filename for generated files (default: 'model').")
@@ -244,7 +273,7 @@ def main():
                 opts[k] = v.replace('_', ' ')
             # --- Vector parsing for orientation control ---
             elif k == 'mean_dir':
-                opts[k] = [float(x) for x in v.split(',')]
+                opts[k] = parse_mean_dir(v)
             # ----------------------------------------------
             else: 
                 # Parse numeric values robustly, handling scientific notation (e.g., 1e-3)
@@ -262,8 +291,9 @@ def main():
         prop_map[current_filler_id] = opts.pop('prop', default_filler)
         protrusion_coef = opts.pop('protrusion_coef', 0.0025)
         
-        # Extract attraction_retries for the hybrid placement logic
+        # Extract attraction_retries and target_phase for the hybrid placement logic
         attraction_retries = opts.pop('attraction_retries', 0)
+        target_phase = opts.pop('target_phase', 'A')
         
         t_step = time.time()
         
@@ -278,7 +308,8 @@ def main():
             'shell_count_grid': shell_count_grid,
             'filler_id': current_filler_id,
             'tunnel_radius': args.tunnel_radius,
-            'placement_registry': placement_registry
+            'placement_registry': placement_registry,
+            'target_phase': target_phase,
         }
         
         if f_type == "flake":

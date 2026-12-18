@@ -23,8 +23,14 @@ Below is a comprehensive reference of all supported filler types (`type`) and th
 | **`staggered`** | Multiple overlapping flakes mimicking exfoliated stacks. | None | `radius` (15), `layer_thickness` (2), `min_layers` (1), `max_layers` (4), `max_offset_pct` (30), `mean_dir` (0,0,1), `kappa` (0.0) |
 | **`rigidfiber`** | Straight rigid cylinder. | `length`, `radius` | `mean_dir` (0,0,1), `kappa` (0.0) |
 | **`flexfiber`** | Flexible fiber generated via a random walk with bending probability. | None | `length` (90), `radius` (2), `max_bend_deg` (90), `max_total_bends` (10) |
-| **`irregfiber`** | Straight rigid fiber with an extruded irregular cross-section (e.g., C-shape, bean). | `length` | `shape` (ellipse)*, `radius` (5.0), `ratio` (0.5), `mean_dir` (0,0,1), `kappa` (0.0)<br>*`shape` accepts: `ellipse`, `bean`, `c-shape`* |
-| **`agglom`** | A localized bundle/agglomerate of multiple flexible fibers. | None | `num_fibers` (5), `length` (90), `radius` (2), `max_bend_deg` (90), `max_total_bends` (10) |
+| **`irregfiber`** | Straight rigid fiber with an extruded irregular cross-section (e.g., C-shape, bean). | `length` | `shape` (`bean` via CLI; `ellipse` in Python API)*, `radius` (5.0), `ratio` (0.5), `mean_dir` (0,0,1), `kappa` (0.0)<br>*`shape` accepts: `ellipse`, `bean`, `c-shape`* |
+| **`agglomerate`** | A localized bundle/agglomerate of multiple flexible fibers. | None | `num_fibers` (5), `length` (90), `radius` (2), `max_bend_deg` (90), `max_total_bends` (10) |
+
+#### Common Optional Recipe Parameters (All Filler Types)
+* `prop=X`: Override the physical property for this specific filler stage (for mechanics mode, separate Young's modulus and Poisson's ratio with `_`, e.g., `prop=1000.0_0.20`).
+* `target_phase=A|B|any` (default: `A`): Select which background polymer phase hosts this filler (`A` = Phase 0, `B` = Phase 1, `any` = place anywhere in the matrix regardless of phase).
+* `protrusion_coef=C` (default: `0.0025`): Adaptive protrusion tolerance into the non-target phase (`<= 0` forbids protrusion).
+* `attraction_retries=N` (default: `0`): Enable aggregation bias in Hard-Core mode by preferring candidates that touch existing filler shells.
 
 ### Orientation Control (Pseudo-Watson Distribution)
 Orientation is controlled via `mean_dir` and `kappa` for `flake`, `staggered`, `rigidfiber`, and `irregfiber`.
@@ -33,10 +39,10 @@ Orientation is controlled via `mean_dir` and `kappa` for `flake`, `staggered`, `
 * `kappa < 0`: Girdle/Equatorial alignment where vectors distribute in the plane perpendicular to the `mean_dir` axis (Pseudo-Watson).
 
 > **⚠️ Note on Coordinate System for `mean_dir`:**
-> Due to the underlying NumPy grid indexing `(Z, Y, X)`, the axis assignment is inverted:
-> * `mean_dir=0,0,1` aligns with the **X-axis**.
-> * `mean_dir=0,1,0` aligns with the **Y-axis**.
-> * `mean_dir=1,0,0` aligns with the **Z-axis**.
+> You can specify `mean_dir` either by intuitive axis name (`X`, `Y`, `Z`, `-X`, `-Y`, `-Z`) or by raw NumPy `(Z, Y, X)` vector components:
+> * `mean_dir=X` (or `mean_dir=0,0,1`) aligns with the **X-axis**.
+> * `mean_dir=Y` (or `mean_dir=0,1,0`) aligns with the **Y-axis**.
+> * `mean_dir=Z` (or `mean_dir=1,0,0`) aligns with the **Z-axis**.
 
 #### Example: Aligned Rigid Fibers (Polar, X-axis)
 ```bash
@@ -74,7 +80,7 @@ Microsimflow provides a decoupled workflow to ingest real experimental data (e.g
 This standalone utility converts raw 3D images into the unified 4-phase MicroSimFlow format (`.raw` and `.nf`), explicitly extracting Primary (Contact) and Secondary (Tunneling) interfaces.
 
 ```bash
-python3 utils/import_image.py \
+python3 import_image.py \
   --input data/experimental_ct.tif \
   --format tiff \
   --voxel_size 5e-7 \
