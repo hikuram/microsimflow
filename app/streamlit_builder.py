@@ -19,11 +19,17 @@ try:
         CACHE_DIR_NAME,
         CAMERA_PRESETS,
         PROJECT_ROOT,
+        QUEUE_STATE_FILENAME,
         STATUS_COMPLETED,
         STATUS_ERROR,
+        STATUS_INTERRUPTED,
         STATUS_PENDING,
         STATUS_RUNNING,
+        SURFACE_STYLES,
+        SURFACE_STYLE_SMOOTH,
+        SURFACE_STYLE_VOXEL,
         build_2d_slice_figure,
+        build_3d_html_export,
         build_advanced_3d_figure,
         build_model_bundle_zip_bytes,
         clean_console_log,
@@ -40,6 +46,7 @@ try:
         render_preview_cache_controls,
         resolve_project_path,
         run_project_command,
+        scan_cached_raw_models,
         summarize_grid_quick,
     )
 except ModuleNotFoundError:
@@ -47,11 +54,17 @@ except ModuleNotFoundError:
         CACHE_DIR_NAME,
         CAMERA_PRESETS,
         PROJECT_ROOT,
+        QUEUE_STATE_FILENAME,
         STATUS_COMPLETED,
         STATUS_ERROR,
+        STATUS_INTERRUPTED,
         STATUS_PENDING,
         STATUS_RUNNING,
+        SURFACE_STYLES,
+        SURFACE_STYLE_SMOOTH,
+        SURFACE_STYLE_VOXEL,
         build_2d_slice_figure,
+        build_3d_html_export,
         build_advanced_3d_figure,
         build_model_bundle_zip_bytes,
         clean_console_log,
@@ -68,6 +81,7 @@ except ModuleNotFoundError:
         render_preview_cache_controls,
         resolve_project_path,
         run_project_command,
+        scan_cached_raw_models,
         summarize_grid_quick,
     )
 
@@ -126,11 +140,16 @@ def init_filler_stage(stage_id: int) -> None:
 def init_state() -> None:
     enforce_preview_cache_limits()
     ensure_project_dir(CACHE_DIR_NAME)
-    st.session_state.setdefault(
-        "recipe_queue",
-        pd.DataFrame(columns=QUEUE_COLUMNS),
-    )
+    if "recipe_queue" not in st.session_state:
+        restored_df, restored_count = load_persisted_queue()
+        st.session_state.recipe_queue = restored_df
+        if restored_count > 0:
+            st.session_state.setdefault(
+                "last_queue_message",
+                f"Recovered {restored_count} queue step(s) from previous session.",
+            )
     st.session_state.setdefault("active_preview", None)
+    st.session_state.setdefault("active_recovered_raw", None)
     st.session_state.setdefault("execution_logs", {})
     st.session_state.setdefault("last_queue_message", None)
     st.session_state.setdefault("filler_params_dict", DEFAULT_FILLER_PARAMS.copy())
@@ -347,6 +366,7 @@ def generate_and_add_sweep() -> None:
         [st.session_state.recipe_queue, pd.DataFrame(new_rows)],
         ignore_index=True,
     )
+    save_persisted_queue(st.session_state.recipe_queue)
     st.session_state.last_queue_message = f"Added {len(new_rows)} step(s) to the queue."
 
 
@@ -354,6 +374,7 @@ def clear_queue() -> None:
     st.session_state.recipe_queue = pd.DataFrame(columns=QUEUE_COLUMNS)
     st.session_state.active_preview = None
     st.session_state.execution_logs = {}
+    save_persisted_queue(st.session_state.recipe_queue)
     st.session_state.last_queue_message = "Queue cleared."
 
 
@@ -379,13 +400,125 @@ def render_queue_metrics(queue_df: pd.DataFrame) -> None:
     completed = int((queue_df["Status"] == STATUS_COMPLETED).sum()) if total else 0
     running = int((queue_df["Status"] == STATUS_RUNNING).sum()) if total else 0
     errors = int((queue_df["Status"] == STATUS_ERROR).sum()) if total else 0
+    interrupted = int((queue_df["Status"] == STATUS_INTERRUPTED).sum()) if total else 0
     pending = int((queue_df["Status"] == STATUS_PENDING).sum()) if total else 0
     with st.container(horizontal=True):
         st.metric("Total", f"{total:,}", border=True)
         st.metric("Pending", f"{pending:,}", border=True)
+        if interrupted:
+            st.metric("Interrupted", f"{interrupted:,}", border=True)
         st.metric("Running", f"{running:,}", border=True)
         st.metric("Completed", f"{completed:,}", border=True)
         st.metric("Errors", f"{errors:,}", border=True)
+
+
+def _queue_state_file() -> Path:
+    return ensure_project_dir(CACHE_DIR_NAME) / QUEUE_STATE_FILENAME
+
+
+def save_persisted_queue(queue_df: pd.DataFrame) -> None:
+    """Persist the builder queue to disk so a browser/WebGL crash never loses progress."""
+    try:
+        state_path = _queue_state_file()
+        records: list[dict[str, object]] = []
+        if queue_df is not None and not queue_df.empty:
+            for _, row in queue_df.iterrows():
+                raw_recipe = row.get("Recipe")
+                if raw_recipe is None or pd.isna(raw_recipe):
+                    continue
+                recipe = str(raw_recipe).strip()
+                if not recipe:
+                    continue
+                records.append(
+                    {
+                        "Recipe": recipe,
+                        "Stretch": _safe_float(row.get("Stretch"), 1.0),
+                        "Seed": _safe_int(row.get("Seed"), -1),
+                        "Status": str(row.get("Status") or STATUS_PENDING),
+                    }
+                )
+        tmp_path = state_path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps(records, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp_path.replace(state_path)
+    except OSError:
+        pass
+
+
+def load_persisted_queue() -> tuple[pd.DataFrame, int]:
+    """Restore queue from disk after a reload or crash; convert stale Running rows to Interrupted."""
+    state_path = _queue_state_file()
+    if not state_path.exists():
+        return pd.DataFrame(columns=QUEUE_COLUMNS), 0
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or not raw:
+            return pd.DataFrame(columns=QUEUE_COLUMNS), 0
+        cleaned: list[dict[str, object]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            recipe = str(item.get("Recipe", "")).strip()
+            if not recipe:
+                continue
+            status = str(item.get("Status", STATUS_PENDING))
+            if status == STATUS_RUNNING:
+                status = STATUS_INTERRUPTED
+            cleaned.append(
+                {
+                    "Recipe": recipe,
+                    "Stretch": _safe_float(item.get("Stretch"), 1.0),
+                    "Seed": _safe_int(item.get("Seed"), -1),
+                    "Status": status,
+                }
+            )
+        if not cleaned:
+            return pd.DataFrame(columns=QUEUE_COLUMNS), 0
+        return pd.DataFrame(cleaned, columns=QUEUE_COLUMNS), len(cleaned)
+    except Exception:
+        return pd.DataFrame(columns=QUEUE_COLUMNS), 0
+
+
+def write_step_sidecar_metadata(
+    out_base: str,
+    stretches: Sequence[float],
+    *,
+    recipe: str,
+    seed: int,
+    bg_type: str,
+    physics_mode: str,
+    solver: str,
+    base_name: str,
+) -> None:
+    """Write lightweight _gui.json metadata next to generated .raw files for recovery browsing."""
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for s in stretches:
+        step_stem = f"{out_base}_L{float(s):.2f}"
+        raw_path = resolve_project_path(f"{step_stem}.raw")
+        if not raw_path.exists():
+            continue
+        meta_path = resolve_project_path(f"{step_stem}_gui.json")
+        payload = {
+            "recipe": str(recipe),
+            "stretch": float(s),
+            "seed": int(seed),
+            "bg_type": str(bg_type),
+            "physics_mode": str(physics_mode),
+            "solver": str(solver),
+            "base_name": str(base_name),
+            "out_base": str(out_base),
+            "step_stem": str(step_stem),
+            "created_at": now_str,
+        }
+        try:
+            meta_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
 
 def _safe_float(value: object, default: float = 1.0) -> float:
@@ -817,6 +950,414 @@ def run_cli_for_step(
     return run_project_command(cmd)
 
 
+def render_model_viewer(
+    *,
+    title_label: str,
+    step_stem: str,
+    base_stem: str | None,
+    raw_path: Path,
+    nz: int,
+    ny: int,
+    nx: int,
+    csv_file_path: str,
+    writer_opt: str,
+    widget_key_suffix: str,
+) -> None:
+    """Shared interactive 3D/2D microstructure viewer & exporter (used for queue & recovered models)."""
+    with st.container(border=True):
+        st.markdown(f"### :material/analytics: Visualization: {title_label}")
+        if not raw_path.exists():
+            st.info(
+                "No geometry binary found for this model yet. Run the step first.",
+                icon=":material/info:",
+            )
+            return
+        if nz <= 0 or ny <= 0 or nx <= 0:
+            st.error(
+                "Could not determine grid dimensions for this .raw file (missing .nf metadata)."
+            )
+            return
+
+        try:
+            mtime_ns = get_file_mtime_ns(raw_path)
+            final_grid = load_raw_voxel_grid(str(raw_path), nz, ny, nx, mtime_ns)
+        except ValueError as exc:
+            st.error(f"Voxel grid dimensions mismatch. {exc}")
+            return
+
+        quick = summarize_grid_quick(final_grid)
+        present_phases: list[int] = quick["present_phases"]  # type: ignore[assignment]
+        csv_row = lookup_csv_row_for_basename(csv_file_path, step_stem)
+        k_suf = hashlib.md5(f"{step_stem}_{widget_key_suffix}".encode("utf-8")).hexdigest()[:8]
+
+        # --- Top Summary Metrics ---
+        with st.container(horizontal=True):
+            st.metric("Grid (X×Y×Z)", f"{nx}×{ny}×{nz}", border=True)
+            st.metric(
+                "Filler Vf",
+                f"{float(quick['filler_total_fraction']) * 100:.2f}%",
+                border=True,
+            )
+            st.metric(
+                "Contact Ratio",
+                f"{float(quick['contact_ratio']):.3f}",
+                border=True,
+            )
+            st.metric(
+                "Tunneling Ratio",
+                f"{float(quick['tunneling_ratio']):.3f}",
+                border=True,
+            )
+            if csv_row and pd.notna(csv_row.get("Connectivity_Ratio")):
+                try:
+                    st.metric(
+                        "Connectivity",
+                        f"{float(csv_row['Connectivity_Ratio']):.3f}",
+                        border=True,
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if csv_row and pd.notna(csv_row.get("chfem_Txx")):
+                try:
+                    st.metric(
+                        "chfem Txx",
+                        f"{float(csv_row['chfem_Txx']):.3g}",
+                        border=True,
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+        legend_html = render_phase_legend_html(present_phases)
+        st.markdown(legend_html, unsafe_allow_html=True)
+
+        # --- Primary 3D Controls ---
+        ctrl_row1_c1, ctrl_row1_c2 = st.columns([2.2, 1.4])
+        default_visible = [p for p in present_phases if p >= 4]
+        if not default_visible:
+            default_visible = [p for p in present_phases if p == 1] or present_phases[:1]
+
+        with ctrl_row1_c1:
+            selected_phases = st.pills(
+                "Visible 3D phases",
+                options=present_phases,
+                default=default_visible,
+                selection_mode="multi",
+                format_func=get_phase_label,
+                key=f"viz_phases_{k_suf}",
+            )
+        with ctrl_row1_c2:
+            surface_style = (
+                st.segmented_control(
+                    "3D surface style",
+                    SURFACE_STYLES,
+                    default=SURFACE_STYLE_SMOOTH,
+                    key=f"viz_style_{k_suf}",
+                )
+                or SURFACE_STYLE_SMOOTH
+            )
+
+        ctrl_row2_c1, ctrl_row2_c2, ctrl_row2_c3 = st.columns([1.2, 1.8, 1.0])
+        with ctrl_row2_c1:
+            view_mode = (
+                st.segmented_control(
+                    "3D view mode",
+                    ["Full RVE", "Detail Crop"],
+                    default="Full RVE",
+                    key=f"viz_mode_{k_suf}",
+                )
+                or "Full RVE"
+            )
+        with ctrl_row2_c2:
+            max_render_dim = 80
+            crop_size = 72
+            crop_center_pct = (50.0, 50.0, 50.0)
+            if view_mode == "Full RVE":
+                max_render_dim = int(
+                    st.slider(
+                        "Max 3D render resolution (lower = smoother camera & lower WebGL RAM)",
+                        min_value=40,
+                        max_value=144,
+                        value=min(80, max(40, max(nz, ny, nx))),
+                        step=8,
+                        key=f"viz_res_{k_suf}",
+                    )
+                )
+            else:
+                crop_size = int(
+                    st.slider(
+                        "Detail crop box (vx, 1:1 full resolution)",
+                        min_value=24,
+                        max_value=min(128, max(24, max(nz, ny, nx))),
+                        value=min(72, max(24, min(nz, ny, nx))),
+                        step=8,
+                        key=f"viz_crop_sz_{k_suf}",
+                    )
+                )
+        with ctrl_row2_c3:
+            camera_preset = st.selectbox(
+                "Camera preset",
+                list(CAMERA_PRESETS.keys()),
+                index=0,
+                key=f"viz_cam_{k_suf}",
+            )
+
+        if view_mode == "Detail Crop":
+            rc1, rc2, rc3 = st.columns(3)
+            cx_pct = float(rc1.slider("Crop Center X (%)", 0, 100, 50, key=f"viz_cx_{k_suf}"))
+            cy_pct = float(rc2.slider("Crop Center Y (%)", 0, 100, 50, key=f"viz_cy_{k_suf}"))
+            cz_pct = float(rc3.slider("Crop Center Z (%)", 0, 100, 50, key=f"viz_cz_{k_suf}"))
+            crop_center_pct = (cz_pct, cy_pct, cx_pct)
+
+        with st.expander(
+            "Appearance, opacity & WebGL performance options",
+            icon=":material/tune:",
+            expanded=False,
+        ):
+            op1, op2, op3 = st.columns(3)
+            filler_opacity = float(
+                op1.slider(
+                    "Filler opacity",
+                    0.1,
+                    1.0,
+                    1.0,
+                    0.05,
+                    key=f"viz_op_f_{k_suf}",
+                    help="1.0 (opaque) avoids WebGL transparency sorting artifacts.",
+                )
+            )
+            interface_opacity = float(
+                op2.slider(
+                    "Interface opacity",
+                    0.1,
+                    1.0,
+                    0.65,
+                    0.05,
+                    key=f"viz_op_i_{k_suf}",
+                )
+            )
+            matrix_opacity = float(
+                op3.slider(
+                    "Matrix (A/B) opacity",
+                    0.05,
+                    1.0,
+                    0.25,
+                    0.05,
+                    key=f"viz_op_m_{k_suf}",
+                )
+            )
+            tg1, tg2, tg3, tg4 = st.columns(4)
+            cap_boundaries = bool(
+                tg1.toggle("Cap cut faces", value=True, key=f"viz_cap_{k_suf}")
+            )
+            show_rve_box = bool(
+                tg2.toggle("RVE wireframe", value=True, key=f"viz_box_{k_suf}")
+            )
+            sync_slice_plane = bool(
+                tg3.toggle("Show 2D slice in 3D", value=True, key=f"viz_sync_{k_suf}")
+            )
+            flatshading = bool(
+                tg4.toggle(
+                    "Flat shading",
+                    value=(surface_style == SURFACE_STYLE_VOXEL),
+                    disabled=(surface_style == SURFACE_STYLE_VOXEL),
+                    key=f"viz_flat_{k_suf}",
+                    help="Always enabled in Voxel (Box) style for crisp cube edges.",
+                )
+            )
+            pf1, pf2, pf3 = st.columns(3)
+            mesh_quality = pf1.selectbox(
+                "Mesh step",
+                [1, 2],
+                index=0,
+                format_func=lambda x: "1 (Fine)" if x == 1 else "2 (Fast / Light)",
+                key=f"viz_mstep_{k_suf}",
+            )
+            auto_budget = bool(
+                pf2.toggle(
+                    "WebGL triangle guard (220k)",
+                    value=True,
+                    key=f"viz_guard_{k_suf}",
+                    help="Automatically steps down mesh density if triangles exceed 220k to prevent browser WebGL crashes.",
+                )
+            )
+            enable_hover = bool(
+                pf3.toggle(
+                    "3D hover tooltips (heavier)",
+                    value=False,
+                    key=f"viz_hover_{k_suf}",
+                    help="Keep OFF for large models to prevent WebGL context loss during continuous camera orbiting.",
+                )
+            )
+
+        # --- Synchronized 3D + 2D Framed Viewports ---
+        col_3d, col_2d = st.columns([1.35, 1.0])
+        with col_2d:
+            st.markdown("**2D voxel slice explorer**")
+            axis_label = (
+                st.segmented_control(
+                    "Slice plane",
+                    ["Z (XY)", "Y (XZ)", "X (YZ)"],
+                    default="Z (XY)",
+                    key=f"viz_axis_{k_suf}",
+                )
+                or "Z (XY)"
+            )
+            slice_axis = axis_label.split()[0]
+            axis_dim = {"Z": nz, "Y": ny, "X": nx}[slice_axis]
+            slice_idx = int(
+                st.slider(
+                    f"{slice_axis}-index",
+                    0,
+                    max(0, axis_dim - 1),
+                    axis_dim // 2,
+                    key=f"viz_sl_{slice_axis}_{k_suf}",
+                )
+            )
+            fig_2d = build_2d_slice_figure(
+                final_grid,
+                axis=slice_axis,
+                slice_idx=slice_idx,
+                height=500,
+            )
+            with st.container(border=True):
+                st.plotly_chart(fig_2d)
+
+        with col_3d:
+            st.markdown("**3D interactive microstructure**")
+            if not selected_phases:
+                fig_3d = None
+                mesh_stats: dict[str, object] = {}
+                st.info("Select at least one phase above to render in 3D.")
+            else:
+                with st.spinner("Building 3D mesh..."):
+                    fig_3d, mesh_stats = build_advanced_3d_figure(
+                        str(raw_path),
+                        nz,
+                        ny,
+                        nx,
+                        mtime_ns,
+                        selected_phases=selected_phases,
+                        surface_style=surface_style,
+                        view_mode=view_mode,
+                        max_render_dim=max_render_dim,
+                        crop_size=crop_size,
+                        crop_center_pct=crop_center_pct,
+                        cap_boundaries=cap_boundaries,
+                        mesh_step=int(mesh_quality),
+                        filler_opacity=filler_opacity,
+                        interface_opacity=interface_opacity,
+                        matrix_opacity=matrix_opacity,
+                        flatshading=flatshading,
+                        show_rve_box=show_rve_box,
+                        slice_overlay=(slice_axis, slice_idx) if sync_slice_plane else None,
+                        camera_preset=camera_preset,
+                        enable_hover=enable_hover,
+                        triangle_budget=220000 if auto_budget else 0,
+                        height=560,
+                    )
+                if fig_3d is not None:
+                    with st.container(border=True):
+                        st.plotly_chart(fig_3d)
+                    roi = mesh_stats["roi_bounds"]
+                    tri_count = int(mesh_stats["triangles"])
+                    st.caption(
+                        f"Style: {mesh_stats['surface_style']} | "
+                        f"{tri_count:,} triangles / {int(mesh_stats['vertices']):,} vertices "
+                        f"(stride={mesh_stats['stride']}, mesh_step={mesh_stats['mesh_step']}, "
+                        f"ROI X:{roi[4]}-{roi[5]}, Y:{roi[2]}-{roi[3]}, Z:{roi[0]}-{roi[1]})"
+                    )
+                    if mesh_stats.get("auto_decimated"):
+                        st.info(
+                            "WebGL triangle guard automatically used mesh_step=2 to keep camera orbiting stable. "
+                            "Use Detail Crop or Voxel (Box) style for crisp local inspection.",
+                            icon=":material/shield:",
+                        )
+                    elif tri_count > 250000:
+                        st.warning(
+                            f"High triangle count ({tri_count:,}). Lower Max 3D render resolution, switch to Voxel (Box), "
+                            "or use Detail Crop to prevent browser WebGL crashes during continuous rotation.",
+                            icon=":material/warning:",
+                        )
+                else:
+                    st.warning(
+                        "Selected phases have no visible surfaces in the current ROI."
+                    )
+
+        # --- Model Export Bar ---
+        st.divider()
+        st.markdown("**Export this model**")
+        ext_map = {"vti": "vti", "zstd": "pv", "arrow": "arrow"}
+        grid_ext = ext_map.get(writer_opt, "vti")
+        grid_out_path = resolve_project_path(f"{step_stem}.{grid_ext}")
+        if not grid_out_path.exists():
+            for fallback_ext in ("vti", "pv", "arrow"):
+                cand = resolve_project_path(f"{step_stem}.{fallback_ext}")
+                if cand.exists():
+                    grid_out_path = cand
+                    grid_ext = fallback_ext
+                    break
+        slice_png_path = resolve_project_path(f"{step_stem}_slice.png")
+
+        exp_col1, exp_col2, exp_col3, exp_col4 = st.columns(4)
+        with exp_col1:
+            if fig_3d is not None:
+                subtitle = (
+                    f"Grid {nx}×{ny}×{nz} | Style: {mesh_stats.get('surface_style', surface_style)} | "
+                    f"Filler Vf: {float(quick['filler_total_fraction']) * 100:.2f}% | "
+                    f"{int(mesh_stats.get('triangles', 0)):,} triangles"
+                )
+                html_3d_bytes = build_3d_html_export(
+                    fig_3d,
+                    title=title_label,
+                    subtitle=subtitle,
+                    legend_html=legend_html,
+                ).encode("utf-8")
+            else:
+                html_3d_bytes = b""
+            st.download_button(
+                "3D Interactive HTML",
+                data=html_3d_bytes,
+                file_name=f"{Path(step_stem).name}_3d.html",
+                mime="text/html",
+                icon=":material/view_in_ar:",
+                disabled=fig_3d is None,
+                width="stretch",
+            )
+        with exp_col2:
+            st.download_button(
+                f"3D Grid (.{grid_ext})",
+                data=grid_out_path.read_bytes() if grid_out_path.exists() else b"",
+                file_name=grid_out_path.name,
+                mime="application/octet-stream",
+                icon=":material/deployed_code:",
+                disabled=not grid_out_path.exists(),
+                width="stretch",
+            )
+        with exp_col3:
+            st.download_button(
+                "2D Slice (.png)",
+                data=slice_png_path.read_bytes() if slice_png_path.exists() else b"",
+                file_name=slice_png_path.name,
+                mime="image/png",
+                icon=":material/image:",
+                disabled=not slice_png_path.exists(),
+                width="stretch",
+            )
+        with exp_col4:
+            bundle_bytes, bundle_files = build_model_bundle_zip_bytes(
+                step_stem, base_stem
+            )
+            st.download_button(
+                f"Model Bundle (.zip, {len(bundle_files)})",
+                data=bundle_bytes,
+                file_name=f"{Path(step_stem).name}_bundle.zip",
+                mime="application/zip",
+                icon=":material/folder_zip:",
+                disabled=len(bundle_files) == 0,
+                width="stretch",
+            )
+
+
 def render_builder() -> None:
     init_state()
 
@@ -1202,7 +1743,8 @@ def render_builder() -> None:
         queue_df = st.session_state.recipe_queue.copy()
         if queue_df.empty:
             st.info(
-                "Add a sweep recipe or import an existing CSV log to create simulation steps.",
+                "Add a sweep recipe or import an existing CSV log to create simulation steps. "
+                "Previously generated models can still be opened from Tab 2 (Cached / Saved Models).",
                 icon=":material/info:",
             )
         else:
@@ -1238,6 +1780,7 @@ def render_builder() -> None:
             st.session_state.recipe_queue
         ):
             st.session_state.recipe_queue = edited_queue.reindex(columns=QUEUE_COLUMNS)
+            save_persisted_queue(st.session_state.recipe_queue)
 
         st.space("small")
         io_col1, io_col2 = st.columns(2)
@@ -1275,6 +1818,7 @@ def render_builder() -> None:
                                     [st.session_state.recipe_queue, imported],
                                     ignore_index=True,
                                 )
+                            save_persisted_queue(st.session_state.recipe_queue)
                             st.session_state.last_queue_message = (
                                 f"Imported {len(imported)} step(s) from {csv_file_path}."
                             )
@@ -1298,6 +1842,7 @@ def render_builder() -> None:
                                     [st.session_state.recipe_queue, imported],
                                     ignore_index=True,
                                 )
+                            save_persisted_queue(st.session_state.recipe_queue)
                             st.session_state.last_queue_message = (
                                 f"Imported {len(imported)} step(s) from {uploaded_csv.name}."
                             )
@@ -1365,268 +1910,302 @@ def render_builder() -> None:
                         st.code(batch_script_text, language="python")
 
     elif active_tab == ":material/visibility: 2. Execute and preview":
-        if st.session_state.recipe_queue.empty:
-            st.info("Please add recipes in step 1 first.", icon=":material/info:")
-        else:
-            with st.container(border=True):
-                st.markdown("### :material/play_circle: Pipeline execution control")
-                options = [
-                    f"[{idx}] {row.Recipe} (L={_safe_float(row.Stretch, 1.0):.2f}, Seed={_safe_int(row.Seed, -1)})"
-                    for idx, row in st.session_state.recipe_queue.iterrows()
-                ]
-                default_opt_idx = 0
-                if st.session_state.active_preview in options:
-                    default_opt_idx = options.index(st.session_state.active_preview)
-                selected_label = st.selectbox(
-                    "Target step", options, index=default_opt_idx
+        has_queue = not st.session_state.recipe_queue.empty
+        default_source = (
+            ":material/play_circle: Queue & execute"
+            if has_queue
+            else ":material/history: Cached / saved models"
+        )
+        preview_source = (
+            st.segmented_control(
+                "Preview source",
+                [
+                    ":material/play_circle: Queue & execute",
+                    ":material/history: Cached / saved models",
+                ],
+                default=default_source,
+                key="builder_tab2_source",
+            )
+            or default_source
+        )
+
+        if preview_source == ":material/play_circle: Queue & execute":
+            if st.session_state.recipe_queue.empty:
+                st.info(
+                    "Queue is empty. Add recipes in step 1, or switch to 'Cached / saved models' "
+                    "to reopen previously generated models.",
+                    icon=":material/info:",
                 )
-                target_idx = options.index(selected_label)
+            else:
+                with st.container(border=True):
+                    st.markdown("### :material/play_circle: Pipeline execution control")
+                    options = [
+                        f"[{idx}] {row.Recipe} (L={_safe_float(row.Stretch, 1.0):.2f}, Seed={_safe_int(row.Seed, -1)})"
+                        for idx, row in st.session_state.recipe_queue.iterrows()
+                    ]
+                    default_opt_idx = 0
+                    if st.session_state.active_preview in options:
+                        default_opt_idx = options.index(st.session_state.active_preview)
+                    selected_label = st.selectbox(
+                        "Target step", options, index=default_opt_idx
+                    )
+                    target_idx = options.index(selected_label)
 
-                @st.fragment
-                def execution_block() -> None:
-                    progress_placeholder = st.empty()
-                    queue_placeholder = st.empty()
-                    log_placeholder = st.empty()
-                    with st.container(horizontal=True):
-                        if st.button(
-                            "Stage preview",
-                            type="secondary",
-                            icon=":material/visibility:",
-                        ):
-                            st.session_state.active_preview = selected_label
-                            st.rerun()
-
-                        if st.button(
-                            "Run selected step",
-                            type="primary",
-                            icon=":material/play_arrow:",
-                        ):
-                            row = st.session_state.recipe_queue.iloc[target_idx]
-                            step_stretch = _safe_float(row["Stretch"], 1.0)
-                            step_seed = _safe_int(row["Seed"], -1)
-                            enforce_preview_cache_limits()
-                            ensure_project_dir(CACHE_DIR_NAME)
-                            out_base = build_step_cache_base(
-                                base_name,
-                                str(row["Recipe"]),
-                                step_seed,
-                                int(grid_size),
-                                int(base_rotation),
-                                stretch_axis,
-                                **cache_kwargs,
-                            )
-                            st.session_state.recipe_queue.at[target_idx, "Status"] = (
-                                STATUS_RUNNING
-                            )
-                            queue_placeholder.dataframe(
-                                st.session_state.recipe_queue,
-                                hide_index=True,
-                            )
-                            with st.spinner("Running pipeline for selected step..."):
-                                res = run_cli_for_step(
-                                    str(row["Recipe"]),
-                                    step_stretch,
-                                    step_seed,
-                                    out_base,
-                                    grid_size=int(grid_size),
-                                    voxel_size=float(voxel_size),
-                                    bg_type=bg_type,
-                                    base_rotation=base_rotation,
-                                    phase_a_ratio=float(phase_a_ratio),
-                                    feature_size=float(feature_size),
-                                    diffusion_factor=float(diffusion_factor),
-                                    physics_mode=physics_mode,
-                                    solver=solver,
-                                    csv_file_path=csv_file_path,
-                                    writer_opt=writer_opt,
-                                    vti_fields_opt=vti_fields_opt,
-                                    prop_a=prop_a,
-                                    prop_b=prop_b,
-                                    prop_pri=prop_pri,
-                                    prop_sec=prop_sec,
-                                    tunnel_radius=int(tunnel_radius),
-                                    contact_radius=int(contact_radius),
-                                    poisson_ratio=float(poisson_ratio),
-                                    stretch_axis=stretch_axis,
-                                    deformation_mode=deformation_mode,
-                                    fine_volume_tol=float(fine_volume_tol),
-                                    fine_max_tilt_deg=float(fine_max_tilt_deg),
-                                    fine_ledger_cap=float(fine_ledger_cap),
-                                    void_phases_opt=void_phases_opt,
-                                    skip_structure_metrics=bool(skip_structure_metrics),
-                                    advanced_metrics=bool(advanced_metrics),
-                                )
-                            st.session_state.execution_logs[target_idx] = (
-                                clean_console_log(res.stdout)
-                            )
-                            st.session_state.recipe_queue.at[target_idx, "Status"] = (
-                                STATUS_COMPLETED
-                                if res.returncode == 0
-                                else STATUS_ERROR
-                            )
-                            if res.returncode == 0:
+                    @st.fragment
+                    def execution_block() -> None:
+                        progress_placeholder = st.empty()
+                        queue_placeholder = st.empty()
+                        log_placeholder = st.empty()
+                        with st.container(horizontal=True):
+                            if st.button(
+                                "Stage preview",
+                                type="secondary",
+                                icon=":material/visibility:",
+                            ):
                                 st.session_state.active_preview = selected_label
-                            queue_placeholder.empty()
-                            st.rerun()
+                                st.rerun()
 
-                        if st.button(
-                            "Run all pending steps",
-                            type="secondary",
-                            icon=":material/fast_forward:",
-                        ):
-                            grouped_pending = group_queue_rows(
-                                st.session_state.recipe_queue,
-                                only_pending=True,
-                            )
-                            total_groups = len(grouped_pending)
-                            last_completed_idx: int | None = None
-                            for g_num, group in enumerate(grouped_pending, start=1):
-                                indices = group["indices"]
-                                for idx in indices:
-                                    st.session_state.recipe_queue.at[idx, "Status"] = (
-                                        STATUS_RUNNING
-                                    )
-                                progress_placeholder.progress(
-                                    (g_num - 1) / max(1, total_groups),
-                                    text=(
-                                        f"Running group {g_num}/{total_groups}: "
-                                        f"{group['recipe']} (stretches={group['stretches']})"
-                                    ),
-                                )
-                                queue_placeholder.dataframe(
-                                    st.session_state.recipe_queue,
-                                    hide_index=True,
-                                )
+                            if st.button(
+                                "Run selected step",
+                                type="primary",
+                                icon=":material/play_arrow:",
+                            ):
+                                row = st.session_state.recipe_queue.iloc[target_idx]
+                                step_stretch = _safe_float(row["Stretch"], 1.0)
+                                step_seed = _safe_int(row["Seed"], -1)
                                 enforce_preview_cache_limits()
                                 ensure_project_dir(CACHE_DIR_NAME)
                                 out_base = build_step_cache_base(
                                     base_name,
-                                    str(group["recipe"]),
-                                    int(group["seed"]),
+                                    str(row["Recipe"]),
+                                    step_seed,
                                     int(grid_size),
                                     int(base_rotation),
                                     stretch_axis,
                                     **cache_kwargs,
                                 )
-                                res = run_cli_for_step(
-                                    str(group["recipe"]),
-                                    group["stretches"],
-                                    int(group["seed"]),
-                                    out_base,
-                                    grid_size=int(grid_size),
-                                    voxel_size=float(voxel_size),
-                                    bg_type=bg_type,
-                                    base_rotation=base_rotation,
-                                    phase_a_ratio=float(phase_a_ratio),
-                                    feature_size=float(feature_size),
-                                    diffusion_factor=float(diffusion_factor),
-                                    physics_mode=physics_mode,
-                                    solver=solver,
-                                    csv_file_path=csv_file_path,
-                                    writer_opt=writer_opt,
-                                    vti_fields_opt=vti_fields_opt,
-                                    prop_a=prop_a,
-                                    prop_b=prop_b,
-                                    prop_pri=prop_pri,
-                                    prop_sec=prop_sec,
-                                    tunnel_radius=int(tunnel_radius),
-                                    contact_radius=int(contact_radius),
-                                    poisson_ratio=float(poisson_ratio),
-                                    stretch_axis=stretch_axis,
-                                    deformation_mode=deformation_mode,
-                                    fine_volume_tol=float(fine_volume_tol),
-                                    fine_max_tilt_deg=float(fine_max_tilt_deg),
-                                    fine_ledger_cap=float(fine_ledger_cap),
-                                    void_phases_opt=void_phases_opt,
-                                    skip_structure_metrics=bool(skip_structure_metrics),
-                                    advanced_metrics=bool(advanced_metrics),
+                                st.session_state.recipe_queue.at[target_idx, "Status"] = (
+                                    STATUS_RUNNING
                                 )
-                                cleaned_log = clean_console_log(res.stdout)
-                                final_status = (
+                                save_persisted_queue(st.session_state.recipe_queue)
+                                queue_placeholder.dataframe(
+                                    st.session_state.recipe_queue,
+                                    hide_index=True,
+                                )
+                                with st.spinner("Running pipeline for selected step..."):
+                                    res = run_cli_for_step(
+                                        str(row["Recipe"]),
+                                        step_stretch,
+                                        step_seed,
+                                        out_base,
+                                        grid_size=int(grid_size),
+                                        voxel_size=float(voxel_size),
+                                        bg_type=bg_type,
+                                        base_rotation=base_rotation,
+                                        phase_a_ratio=float(phase_a_ratio),
+                                        feature_size=float(feature_size),
+                                        diffusion_factor=float(diffusion_factor),
+                                        physics_mode=physics_mode,
+                                        solver=solver,
+                                        csv_file_path=csv_file_path,
+                                        writer_opt=writer_opt,
+                                        vti_fields_opt=vti_fields_opt,
+                                        prop_a=prop_a,
+                                        prop_b=prop_b,
+                                        prop_pri=prop_pri,
+                                        prop_sec=prop_sec,
+                                        tunnel_radius=int(tunnel_radius),
+                                        contact_radius=int(contact_radius),
+                                        poisson_ratio=float(poisson_ratio),
+                                        stretch_axis=stretch_axis,
+                                        deformation_mode=deformation_mode,
+                                        fine_volume_tol=float(fine_volume_tol),
+                                        fine_max_tilt_deg=float(fine_max_tilt_deg),
+                                        fine_ledger_cap=float(fine_ledger_cap),
+                                        void_phases_opt=void_phases_opt,
+                                        skip_structure_metrics=bool(skip_structure_metrics),
+                                        advanced_metrics=bool(advanced_metrics),
+                                    )
+                                st.session_state.execution_logs[target_idx] = (
+                                    clean_console_log(res.stdout)
+                                )
+                                st.session_state.recipe_queue.at[target_idx, "Status"] = (
                                     STATUS_COMPLETED
                                     if res.returncode == 0
                                     else STATUS_ERROR
                                 )
-                                for idx in indices:
-                                    st.session_state.execution_logs[idx] = cleaned_log
-                                    st.session_state.recipe_queue.at[idx, "Status"] = (
-                                        final_status
-                                    )
+                                save_persisted_queue(st.session_state.recipe_queue)
                                 if res.returncode == 0:
-                                    last_completed_idx = int(indices[-1])
-                                else:
-                                    break
-                            if (
-                                last_completed_idx is not None
-                                and 0 <= last_completed_idx < len(options)
+                                    write_step_sidecar_metadata(
+                                        out_base,
+                                        [step_stretch],
+                                        recipe=str(row["Recipe"]),
+                                        seed=step_seed,
+                                        bg_type=bg_type,
+                                        physics_mode=physics_mode,
+                                        solver=solver,
+                                        base_name=base_name,
+                                    )
+                                    st.session_state.active_preview = selected_label
+                                queue_placeholder.empty()
+                                st.rerun()
+
+                            if st.button(
+                                "Run all pending steps",
+                                type="secondary",
+                                icon=":material/fast_forward:",
                             ):
-                                st.session_state.active_preview = options[
-                                    last_completed_idx
-                                ]
-                            progress_placeholder.empty()
-                            queue_placeholder.empty()
-                            st.rerun()
+                                grouped_pending = group_queue_rows(
+                                    st.session_state.recipe_queue,
+                                    only_pending=True,
+                                )
+                                total_groups = len(grouped_pending)
+                                last_completed_idx: int | None = None
+                                for g_num, group in enumerate(grouped_pending, start=1):
+                                    indices = group["indices"]
+                                    for idx in indices:
+                                        st.session_state.recipe_queue.at[idx, "Status"] = (
+                                            STATUS_RUNNING
+                                        )
+                                    save_persisted_queue(st.session_state.recipe_queue)
+                                    progress_placeholder.progress(
+                                        (g_num - 1) / max(1, total_groups),
+                                        text=(
+                                            f"Running group {g_num}/{total_groups}: "
+                                            f"{group['recipe']} (stretches={group['stretches']})"
+                                        ),
+                                    )
+                                    queue_placeholder.dataframe(
+                                        st.session_state.recipe_queue,
+                                        hide_index=True,
+                                    )
+                                    enforce_preview_cache_limits()
+                                    ensure_project_dir(CACHE_DIR_NAME)
+                                    out_base = build_step_cache_base(
+                                        base_name,
+                                        str(group["recipe"]),
+                                        int(group["seed"]),
+                                        int(grid_size),
+                                        int(base_rotation),
+                                        stretch_axis,
+                                        **cache_kwargs,
+                                    )
+                                    res = run_cli_for_step(
+                                        str(group["recipe"]),
+                                        group["stretches"],
+                                        int(group["seed"]),
+                                        out_base,
+                                        grid_size=int(grid_size),
+                                        voxel_size=float(voxel_size),
+                                        bg_type=bg_type,
+                                        base_rotation=base_rotation,
+                                        phase_a_ratio=float(phase_a_ratio),
+                                        feature_size=float(feature_size),
+                                        diffusion_factor=float(diffusion_factor),
+                                        physics_mode=physics_mode,
+                                        solver=solver,
+                                        csv_file_path=csv_file_path,
+                                        writer_opt=writer_opt,
+                                        vti_fields_opt=vti_fields_opt,
+                                        prop_a=prop_a,
+                                        prop_b=prop_b,
+                                        prop_pri=prop_pri,
+                                        prop_sec=prop_sec,
+                                        tunnel_radius=int(tunnel_radius),
+                                        contact_radius=int(contact_radius),
+                                        poisson_ratio=float(poisson_ratio),
+                                        stretch_axis=stretch_axis,
+                                        deformation_mode=deformation_mode,
+                                        fine_volume_tol=float(fine_volume_tol),
+                                        fine_max_tilt_deg=float(fine_max_tilt_deg),
+                                        fine_ledger_cap=float(fine_ledger_cap),
+                                        void_phases_opt=void_phases_opt,
+                                        skip_structure_metrics=bool(skip_structure_metrics),
+                                        advanced_metrics=bool(advanced_metrics),
+                                    )
+                                    cleaned_log = clean_console_log(res.stdout)
+                                    final_status = (
+                                        STATUS_COMPLETED
+                                        if res.returncode == 0
+                                        else STATUS_ERROR
+                                    )
+                                    for idx in indices:
+                                        st.session_state.execution_logs[idx] = cleaned_log
+                                        st.session_state.recipe_queue.at[idx, "Status"] = (
+                                            final_status
+                                        )
+                                    save_persisted_queue(st.session_state.recipe_queue)
+                                    if res.returncode == 0:
+                                        write_step_sidecar_metadata(
+                                            out_base,
+                                            group["stretches"],
+                                            recipe=str(group["recipe"]),
+                                            seed=int(group["seed"]),
+                                            bg_type=bg_type,
+                                            physics_mode=physics_mode,
+                                            solver=solver,
+                                            base_name=base_name,
+                                        )
+                                        last_completed_idx = int(indices[-1])
+                                    else:
+                                        break
+                                if (
+                                    last_completed_idx is not None
+                                    and 0 <= last_completed_idx < len(options)
+                                ):
+                                    st.session_state.active_preview = options[
+                                        last_completed_idx
+                                    ]
+                                progress_placeholder.empty()
+                                queue_placeholder.empty()
+                                st.rerun()
+
+                            if target_idx in st.session_state.execution_logs:
+                                st.button(
+                                    "Clear logs",
+                                    icon=":material/clear_all:",
+                                    on_click=clear_log,
+                                )
 
                         if target_idx in st.session_state.execution_logs:
-                            st.button(
-                                "Clear logs",
-                                icon=":material/clear_all:",
-                                on_click=clear_log,
-                            )
+                            with log_placeholder.expander(
+                                f"Output log for step {target_idx}",
+                                expanded=False,
+                                icon=":material/terminal:",
+                            ):
+                                st.code(st.session_state.execution_logs[target_idx])
 
-                    if target_idx in st.session_state.execution_logs:
-                        with log_placeholder.expander(
-                            f"Output log for step {target_idx}",
-                            expanded=False,
-                            icon=":material/terminal:",
-                        ):
-                            st.code(st.session_state.execution_logs[target_idx])
+                    execution_block()
 
-                execution_block()
+                st.space("medium")
 
-            st.space("medium")
-
-            @st.fragment
-            def preview_block() -> None:
-                if not st.session_state.active_preview:
-                    return
-                try:
-                    active_idx = options.index(st.session_state.active_preview)
-                    row = st.session_state.recipe_queue.iloc[active_idx]
-                except ValueError:
-                    st.warning("Selected preview step is no longer in the queue.")
-                    return
-
-                stretch = _safe_float(row["Stretch"], 1.0)
-                step_seed = _safe_int(row["Seed"], -1)
-                enforce_preview_cache_limits()
-                ensure_project_dir(CACHE_DIR_NAME)
-                out_base = build_step_cache_base(
-                    base_name,
-                    str(row["Recipe"]),
-                    step_seed,
-                    int(grid_size),
-                    int(base_rotation),
-                    stretch_axis,
-                    **cache_kwargs,
-                )
-                step_stem = f"{out_base}_L{stretch:.2f}"
-                raw_file = f"{step_stem}.raw"
-                nf_file = f"{step_stem}.nf"
-                raw_path = resolve_project_path(raw_file)
-                nf_path = resolve_project_path(nf_file)
-
-                with st.container(border=True):
-                    st.markdown(
-                        "### :material/analytics: "
-                        f"Visualization: {st.session_state.active_preview}"
-                    )
-                    if not raw_path.exists():
-                        st.info(
-                            "No geometry binary found for this step. Run the step first.",
-                            icon=":material/info:",
-                        )
+                @st.fragment
+                def preview_block() -> None:
+                    if not st.session_state.active_preview:
                         return
+                    try:
+                        active_idx = options.index(st.session_state.active_preview)
+                        row = st.session_state.recipe_queue.iloc[active_idx]
+                    except ValueError:
+                        st.warning("Selected preview step is no longer in the queue.")
+                        return
+
+                    stretch = _safe_float(row["Stretch"], 1.0)
+                    step_seed = _safe_int(row["Seed"], -1)
+                    enforce_preview_cache_limits()
+                    ensure_project_dir(CACHE_DIR_NAME)
+                    out_base = build_step_cache_base(
+                        base_name,
+                        str(row["Recipe"]),
+                        step_seed,
+                        int(grid_size),
+                        int(base_rotation),
+                        stretch_axis,
+                        **cache_kwargs,
+                    )
+                    step_stem = f"{out_base}_L{stretch:.2f}"
+                    raw_path = resolve_project_path(f"{step_stem}.raw")
+                    nf_path = resolve_project_path(f"{step_stem}.nf")
 
                     if nf_path.exists():
                         nz, ny, nx = read_grid_shape(str(nf_path), int(grid_size))
@@ -1645,332 +2224,144 @@ def render_builder() -> None:
                             ny = max(1, int(round(int(grid_size) * lam_nu)))
                             nx = max(1, int(round(int(grid_size) * lam_nu)))
 
-                    try:
-                        mtime_ns = get_file_mtime_ns(raw_path)
-                        final_grid = load_raw_voxel_grid(
-                            str(raw_path), nz, ny, nx, mtime_ns
-                        )
-                    except ValueError as exc:
-                        st.error(f"Voxel grid dimensions mismatch. {exc}")
-                        return
-
-                    quick = summarize_grid_quick(final_grid)
-                    present_phases: list[int] = quick["present_phases"]  # type: ignore[assignment]
-                    csv_row = lookup_csv_row_for_basename(csv_file_path, step_stem)
-
-                    # --- Top Summary Metrics ---
-                    with st.container(horizontal=True):
-                        st.metric("Grid (X×Y×Z)", f"{nx}×{ny}×{nz}", border=True)
-                        st.metric(
-                            "Filler Vf",
-                            f"{float(quick['filler_total_fraction']) * 100:.2f}%",
-                            border=True,
-                        )
-                        st.metric(
-                            "Contact Ratio",
-                            f"{float(quick['contact_ratio']):.3f}",
-                            border=True,
-                        )
-                        st.metric(
-                            "Tunneling Ratio",
-                            f"{float(quick['tunneling_ratio']):.3f}",
-                            border=True,
-                        )
-                        if csv_row and pd.notna(csv_row.get("Connectivity_Ratio")):
-                            try:
-                                st.metric(
-                                    "Connectivity",
-                                    f"{float(csv_row['Connectivity_Ratio']):.3f}",
-                                    border=True,
-                                )
-                            except (TypeError, ValueError):
-                                pass
-                        if csv_row and pd.notna(csv_row.get("chfem_Txx")):
-                            try:
-                                st.metric(
-                                    "chfem Txx",
-                                    f"{float(csv_row['chfem_Txx']):.3g}",
-                                    border=True,
-                                )
-                            except (TypeError, ValueError):
-                                pass
-
-                    st.markdown(
-                        render_phase_legend_html(present_phases),
-                        unsafe_allow_html=True,
+                    render_model_viewer(
+                        title_label=str(st.session_state.active_preview),
+                        step_stem=step_stem,
+                        base_stem=out_base,
+                        raw_path=raw_path,
+                        nz=nz,
+                        ny=ny,
+                        nx=nx,
+                        csv_file_path=csv_file_path,
+                        writer_opt=writer_opt,
+                        widget_key_suffix="queue",
                     )
 
-                    # --- Interactive 3D / 2D Control Strip ---
-                    ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2.2, 1.3, 1.0])
-                    default_visible = [p for p in present_phases if p >= 4]
-                    if not default_visible:
-                        default_visible = [p for p in present_phases if p == 1] or present_phases[:1]
+                preview_block()
 
-                    with ctrl_col1:
-                        selected_phases = st.pills(
-                            "Visible 3D phases",
-                            options=present_phases,
-                            default=default_visible,
-                            selection_mode="multi",
-                            format_func=get_phase_label,
-                            key=f"viz_phases_{step_stem}",
-                        )
-                    with ctrl_col2:
-                        view_mode = (
-                            st.segmented_control(
-                                "3D view mode",
-                                ["Full RVE", "Detail Crop"],
-                                default="Full RVE",
-                                key=f"viz_mode_{step_stem}",
-                            )
-                            or "Full RVE"
-                        )
-                    with ctrl_col3:
-                        camera_preset = st.selectbox(
-                            "Camera preset",
-                            list(CAMERA_PRESETS.keys()),
-                            index=0,
-                            key=f"viz_cam_{step_stem}",
-                        )
+        else:
+            # --- Cached / Saved Models Browser (Crash Recovery & History) ---
+            with st.container(border=True):
+                st.markdown("### :material/history: Cached & saved models (Recovery)")
+                st.caption(
+                    "Browse previously generated .raw models on disk even after a browser crash, "
+                    "page reload, or sidebar setting change."
+                )
+                dir_col, btn_col = st.columns([4, 1])
+                scan_dir = dir_col.text_input(
+                    "Model folder to scan",
+                    value=CACHE_DIR_NAME,
+                    key="builder_recovery_scan_dir",
+                    help="Default is .gui_preview_cache, or enter any result folder (e.g. result_exp0_01).",
+                )
+                if btn_col.button(
+                    "Refresh",
+                    icon=":material/refresh:",
+                    width="stretch",
+                ):
+                    st.rerun()
 
-                    # Mode-specific resolution / ROI controls
-                    max_render_dim = 100
-                    crop_size = 80
-                    crop_center_pct = (50.0, 50.0, 50.0)
-                    if view_mode == "Full RVE":
-                        max_render_dim = int(
-                            st.slider(
-                                "Max 3D render resolution (auto downsampling above this size)",
-                                min_value=48,
-                                max_value=160,
-                                value=min(100, max(48, max(nz, ny, nx))),
-                                step=8,
-                                key=f"viz_res_{step_stem}",
-                            )
+                cached_df = scan_cached_raw_models(scan_dir, csv_log_path=csv_file_path)
+                if cached_df.empty:
+                    st.info(
+                        f"No generated .raw models found in `{scan_dir}`.",
+                        icon=":material/info:",
+                    )
+                else:
+                    display_cols = [
+                        "Model",
+                        "Grid",
+                        "Mode",
+                        "BG",
+                        "Stretch",
+                        "Size",
+                        "Updated",
+                        "Recipe",
+                    ]
+                    st.dataframe(
+                        cached_df[display_cols],
+                        hide_index=True,
+                        height=220,
+                    )
+                    model_labels = [
+                        f"{r['Model']} ({r['Grid']}, {r['Updated']})"
+                        + (f" — {r['Recipe']}" if r["Recipe"] else "")
+                        for _, r in cached_df.iterrows()
+                    ]
+                    default_rec_idx = 0
+                    if st.session_state.active_recovered_raw in cached_df["Raw Path"].tolist():
+                        default_rec_idx = cached_df["Raw Path"].tolist().index(
+                            st.session_state.active_recovered_raw
                         )
-                    else:
-                        rc1, rc2, rc3, rc4 = st.columns(4)
-                        crop_size = int(
-                            rc1.slider(
-                                "Crop box (vx)",
-                                min_value=24,
-                                max_value=min(140, max(24, max(nz, ny, nx))),
-                                value=min(80, max(24, min(nz, ny, nx))),
-                                step=8,
-                                key=f"viz_crop_sz_{step_stem}",
-                            )
-                        )
-                        cx_pct = float(
-                            rc2.slider("Center X (%)", 0, 100, 50, key=f"viz_cx_{step_stem}")
-                        )
-                        cy_pct = float(
-                            rc3.slider("Center Y (%)", 0, 100, 50, key=f"viz_cy_{step_stem}")
-                        )
-                        cz_pct = float(
-                            rc4.slider("Center Z (%)", 0, 100, 50, key=f"viz_cz_{step_stem}")
-                        )
-                        crop_center_pct = (cz_pct, cy_pct, cx_pct)
+                    sel_rec_label = st.selectbox(
+                        "Select cached model to inspect or export",
+                        model_labels,
+                        index=default_rec_idx,
+                        key="builder_recovery_select",
+                    )
+                    rec_idx = model_labels.index(sel_rec_label)
+                    rec_row = cached_df.iloc[rec_idx]
 
-                    with st.expander(
-                        "Appearance, opacity & mesh options",
-                        icon=":material/tune:",
-                        expanded=False,
+                    act_c1, act_c2 = st.columns([1, 1])
+                    if act_c1.button(
+                        "Open 3D / 2D preview",
+                        type="primary",
+                        icon=":material/visibility:",
+                        width="stretch",
                     ):
-                        op1, op2, op3 = st.columns(3)
-                        filler_opacity = float(
-                            op1.slider(
-                                "Filler opacity",
-                                0.1,
-                                1.0,
-                                1.0,
-                                0.05,
-                                key=f"viz_op_f_{step_stem}",
-                                help="1.0 (opaque) avoids WebGL transparency sorting artifacts.",
-                            )
+                        st.session_state.active_recovered_raw = str(rec_row["Raw Path"])
+                        st.rerun()
+
+                    has_recipe = bool(str(rec_row["Recipe"]).strip())
+                    if act_c2.button(
+                        "Restore recipe to queue",
+                        type="secondary",
+                        icon=":material/add_to_queue:",
+                        disabled=not has_recipe,
+                        width="stretch",
+                    ):
+                        new_row = pd.DataFrame(
+                            [
+                                {
+                                    "Recipe": str(rec_row["Recipe"]),
+                                    "Stretch": _safe_float(rec_row["Stretch"], 1.0),
+                                    "Seed": _safe_int(rec_row["Seed"], -1),
+                                    "Status": STATUS_COMPLETED,
+                                }
+                            ],
+                            columns=QUEUE_COLUMNS,
                         )
-                        interface_opacity = float(
-                            op2.slider(
-                                "Interface opacity",
-                                0.1,
-                                1.0,
-                                0.65,
-                                0.05,
-                                key=f"viz_op_i_{step_stem}",
-                            )
+                        st.session_state.recipe_queue = pd.concat(
+                            [st.session_state.recipe_queue, new_row],
+                            ignore_index=True,
                         )
-                        matrix_opacity = float(
-                            op3.slider(
-                                "Matrix (A/B) opacity",
-                                0.05,
-                                1.0,
-                                0.25,
-                                0.05,
-                                key=f"viz_op_m_{step_stem}",
-                            )
-                        )
-                        tg1, tg2, tg3, tg4, tg5 = st.columns(5)
-                        cap_boundaries = bool(
-                            tg1.toggle("Cap cut faces", value=True, key=f"viz_cap_{step_stem}")
-                        )
-                        show_rve_box = bool(
-                            tg2.toggle("RVE wireframe", value=True, key=f"viz_box_{step_stem}")
-                        )
-                        sync_slice_plane = bool(
-                            tg3.toggle("Show 2D slice in 3D", value=True, key=f"viz_sync_{step_stem}")
-                        )
-                        flatshading = bool(
-                            tg4.toggle("Flat shading", value=False, key=f"viz_flat_{step_stem}")
-                        )
-                        mesh_quality = tg5.selectbox(
-                            "Mesh step",
-                            [1, 2],
-                            index=0,
-                            format_func=lambda x: "1 (Fine)" if x == 1 else "2 (Fast)",
-                            key=f"viz_mstep_{step_stem}",
+                        save_persisted_queue(st.session_state.recipe_queue)
+                        st.success("Restored step to the simulation queue.")
+
+            if st.session_state.active_recovered_raw and not cached_df.empty:
+                matched_rec = cached_df[
+                    cached_df["Raw Path"] == st.session_state.active_recovered_raw
+                ]
+                if not matched_rec.empty:
+                    r_item = matched_rec.iloc[0]
+                    st.space("medium")
+
+                    @st.fragment
+                    def recovered_preview_block() -> None:
+                        render_model_viewer(
+                            title_label=f"{r_item['Model']} ({r_item['Grid']})",
+                            step_stem=str(r_item["Step Stem"]),
+                            base_stem=str(r_item["Base Stem"]),
+                            raw_path=Path(str(r_item["Raw Path"])),
+                            nz=int(r_item["NZ"]),
+                            ny=int(r_item["NY"]),
+                            nx=int(r_item["NX"]),
+                            csv_file_path=csv_file_path,
+                            writer_opt=writer_opt,
+                            widget_key_suffix="recovered",
                         )
 
-                    # --- 2D Slice Axis Controls & Synchronized 3D View ---
-                    col_3d, col_2d = st.columns([1.3, 1.0])
-                    with col_2d:
-                        st.markdown("**2D voxel slice explorer**")
-                        axis_label = (
-                            st.segmented_control(
-                                "Slice plane",
-                                ["Z (XY)", "Y (XZ)", "X (YZ)"],
-                                default="Z (XY)",
-                                key=f"viz_axis_{step_stem}",
-                            )
-                            or "Z (XY)"
-                        )
-                        slice_axis = axis_label.split()[0]
-                        axis_dim = {"Z": nz, "Y": ny, "X": nx}[slice_axis]
-                        slice_idx = int(
-                            st.slider(
-                                f"{slice_axis}-index",
-                                0,
-                                max(0, axis_dim - 1),
-                                axis_dim // 2,
-                                key=f"viz_sl_{slice_axis}_{step_stem}",
-                            )
-                        )
-                        fig_2d = build_2d_slice_figure(
-                            final_grid,
-                            axis=slice_axis,
-                            slice_idx=slice_idx,
-                            height=480,
-                        )
-                        st.plotly_chart(fig_2d)
-
-                    with col_3d:
-                        st.markdown("**3D interactive microstructure**")
-                        if not selected_phases:
-                            fig_3d = None
-                            mesh_stats: dict[str, object] = {}
-                            st.info("Select at least one phase above to render in 3D.")
-                        else:
-                            with st.spinner("Building 3D isosurface mesh..."):
-                                fig_3d, mesh_stats = build_advanced_3d_figure(
-                                    str(raw_path),
-                                    nz,
-                                    ny,
-                                    nx,
-                                    mtime_ns,
-                                    selected_phases=selected_phases,
-                                    view_mode=view_mode,
-                                    max_render_dim=max_render_dim,
-                                    crop_size=crop_size,
-                                    crop_center_pct=crop_center_pct,
-                                    cap_boundaries=cap_boundaries,
-                                    mesh_step=int(mesh_quality),
-                                    filler_opacity=filler_opacity,
-                                    interface_opacity=interface_opacity,
-                                    matrix_opacity=matrix_opacity,
-                                    flatshading=flatshading,
-                                    show_rve_box=show_rve_box,
-                                    slice_overlay=(slice_axis, slice_idx) if sync_slice_plane else None,
-                                    camera_preset=camera_preset,
-                                    height=520,
-                                )
-                            if fig_3d is not None:
-                                st.plotly_chart(fig_3d)
-                                roi = mesh_stats["roi_bounds"]
-                                st.caption(
-                                    f"Rendered {int(mesh_stats['triangles']):,} triangles / "
-                                    f"{int(mesh_stats['vertices']):,} vertices "
-                                    f"(stride={mesh_stats['stride']}, mesh_step={mesh_stats['mesh_step']}, "
-                                    f"ROI X:{roi[4]}-{roi[5]}, Y:{roi[2]}-{roi[3]}, Z:{roi[0]}-{roi[1]})"
-                                )
-                            else:
-                                st.warning(
-                                    "Selected phases have no visible surfaces in the current ROI."
-                                )
-
-                    # --- Model Export Bar ---
-                    st.divider()
-                    st.markdown("**Export this model**")
-                    ext_map = {"vti": "vti", "zstd": "pv", "arrow": "arrow"}
-                    grid_ext = ext_map.get(writer_opt, "vti")
-                    grid_out_path = resolve_project_path(f"{step_stem}.{grid_ext}")
-                    if not grid_out_path.exists():
-                        for fallback_ext in ("vti", "pv", "arrow"):
-                            cand = resolve_project_path(f"{step_stem}.{fallback_ext}")
-                            if cand.exists():
-                                grid_out_path = cand
-                                grid_ext = fallback_ext
-                                break
-                    slice_png_path = resolve_project_path(f"{step_stem}_slice.png")
-
-                    exp_col1, exp_col2, exp_col3, exp_col4 = st.columns(4)
-                    with exp_col1:
-                        html_3d_bytes = (
-                            fig_3d.to_html(include_plotlyjs="cdn", full_html=True).encode("utf-8")
-                            if fig_3d is not None
-                            else b""
-                        )
-                        st.download_button(
-                            "3D Interactive HTML",
-                            data=html_3d_bytes,
-                            file_name=f"{Path(step_stem).name}_3d.html",
-                            mime="text/html",
-                            icon=":material/view_in_ar:",
-                            disabled=fig_3d is None,
-                            width="stretch",
-                        )
-                    with exp_col2:
-                        st.download_button(
-                            f"3D Grid (.{grid_ext})",
-                            data=grid_out_path.read_bytes() if grid_out_path.exists() else b"",
-                            file_name=grid_out_path.name,
-                            mime="application/octet-stream",
-                            icon=":material/deployed_code:",
-                            disabled=not grid_out_path.exists(),
-                            width="stretch",
-                        )
-                    with exp_col3:
-                        st.download_button(
-                            "2D Slice (.png)",
-                            data=slice_png_path.read_bytes() if slice_png_path.exists() else b"",
-                            file_name=slice_png_path.name,
-                            mime="image/png",
-                            icon=":material/image:",
-                            disabled=not slice_png_path.exists(),
-                            width="stretch",
-                        )
-                    with exp_col4:
-                        bundle_bytes, bundle_files = build_model_bundle_zip_bytes(
-                            step_stem, out_base
-                        )
-                        st.download_button(
-                            f"Model Bundle (.zip, {len(bundle_files)})",
-                            data=bundle_bytes,
-                            file_name=f"{Path(step_stem).name}_bundle.zip",
-                            mime="application/zip",
-                            icon=":material/folder_zip:",
-                            disabled=len(bundle_files) == 0,
-                            width="stretch",
-                        )
-
-            preview_block()
+                    recovered_preview_block()
 
     elif active_tab == ":material/dashboard: 3. Dashboard":
         html_out = csv_file_path.replace(".csv", ".html")

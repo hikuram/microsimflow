@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import copy
+import datetime
+import html as html_lib
 import io
 import json
 import os
@@ -21,10 +24,12 @@ STATUS_PENDING = "Pending"
 STATUS_RUNNING = "Running"
 STATUS_COMPLETED = "Completed"
 STATUS_ERROR = "Error"
+STATUS_INTERRUPTED = "Interrupted"
 CACHE_DIR_NAME = ".gui_preview_cache"
 PREVIEW_CACHE_MAX_BYTES = 512 * 1024 * 1024
 PREVIEW_CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 DOWNLOAD_DIR_NAME = ".gui_downloads"
+QUEUE_STATE_FILENAME = ".builder_queue_state.json"
 
 BASE_PHASE_COLORS: dict[int, str] = {
     0: "#334155",  # Polymer A (Matrix)
@@ -60,6 +65,10 @@ CAMERA_PRESETS: dict[str, dict[str, dict[str, float]]] = {
         "up": {"x": 0.0, "y": 0.0, "z": 1.0},
     },
 }
+
+SURFACE_STYLE_SMOOTH = "Smooth (Isosurface)"
+SURFACE_STYLE_VOXEL = "Voxel (Box)"
+SURFACE_STYLES = [SURFACE_STYLE_SMOOTH, SURFACE_STYLE_VOXEL]
 
 
 def get_phase_color(phase_id: int) -> str:
@@ -152,6 +161,7 @@ def build_model_bundle_zip_bytes(
             ".arrow",
             "_slice.png",
             "_metrics.txt",
+            "_gui.json",
         ):
             p = parent_dir / f"{stem_name}{suffix}"
             if p.exists() and p.is_file():
@@ -181,6 +191,113 @@ def build_model_bundle_zip_bytes(
             zf.write(file_path, arcname)
             included.append(arcname)
     return buf.getvalue(), included
+
+
+def scan_cached_raw_models(
+    search_dir: str | os.PathLike[str] = CACHE_DIR_NAME,
+    csv_log_path: str | os.PathLike[str] | None = None,
+) -> pd.DataFrame:
+    """Scan a directory for generated .raw models so crashed/reloaded sessions can recover them."""
+    root = resolve_project_path(search_dir)
+    if not root.exists() or not root.is_dir():
+        return pd.DataFrame()
+
+    csv_lookup_by_stem: dict[str, dict[str, object]] = {}
+    if csv_log_path is not None:
+        csv_file = resolve_project_path(csv_log_path)
+        if csv_file.exists() and csv_file.is_file():
+            try:
+                csv_df = load_csv_log(str(csv_file), get_file_mtime_ns(csv_file))
+                if not csv_df.empty and "Basename" in csv_df.columns:
+                    for _, crow in csv_df.iterrows():
+                        b_str = str(crow["Basename"])
+                        csv_lookup_by_stem[Path(b_str).name] = crow.to_dict()
+            except Exception:
+                pass
+
+    records: list[dict[str, object]] = []
+    for raw_path in sorted(
+        root.rglob("*.raw"),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    ):
+        if not raw_path.is_file():
+            continue
+        stem_path = raw_path.with_suffix("")
+        stem_name = stem_path.name
+        nf_path = raw_path.with_suffix(".nf")
+        if not nf_path.exists() and stem_name.endswith("_final"):
+            alt_nf = raw_path.parent / f"{stem_name[:-6]}_meta.nf"
+            if alt_nf.exists():
+                nf_path = alt_nf
+
+        gui_meta_path = raw_path.parent / f"{stem_name}_gui.json"
+        gui_meta: dict[str, object] = {}
+        if gui_meta_path.exists():
+            try:
+                gui_meta = json.loads(gui_meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                gui_meta = {}
+
+        csv_meta = csv_lookup_by_stem.get(stem_name, {})
+
+        stat = raw_path.stat()
+        nz, ny, nx = (0, 0, 0)
+        if nf_path.exists():
+            nz, ny, nx = read_grid_shape(str(nf_path), 0)
+        if nz == 0 and isinstance(csv_meta.get("Grid_Size"), str):
+            parts = str(csv_meta["Grid_Size"]).split("x")
+            if len(parts) == 3:
+                try:
+                    nx, ny, nz = int(parts[0]), int(parts[1]), int(parts[2])
+                except ValueError:
+                    nz, ny, nx = (0, 0, 0)
+        if nz == 0:
+            side = int(round(stat.st_size ** (1.0 / 3.0)))
+            if side > 0 and side ** 3 == stat.st_size:
+                nz = ny = nx = side
+
+        grid_label = f"{nx}x{ny}x{nz}" if (nz > 0 and ny > 0 and nx > 0) else "Unknown"
+        recipe = str(gui_meta.get("recipe") or csv_meta.get("Recipe") or "")
+        bg_type = str(gui_meta.get("bg_type") or csv_meta.get("BG_Type") or "")
+        mode = str(gui_meta.get("physics_mode") or csv_meta.get("Mode") or "")
+        stretch_val = gui_meta.get("stretch")
+        if stretch_val is None and pd.notna(csv_meta.get("Stretch_Ratio")):
+            stretch_val = csv_meta.get("Stretch_Ratio")
+        if stretch_val is None:
+            m_stretch = re.search(r"_L([0-9]+\.[0-9]+)$", stem_name)
+            if m_stretch:
+                stretch_val = float(m_stretch.group(1))
+        seed_val = gui_meta.get("seed", -1)
+        out_base = str(gui_meta.get("out_base") or re.sub(r"_L[0-9]+\.[0-9]+$", "", str(stem_path)))
+
+        records.append(
+            {
+                "Model": stem_name,
+                "Grid": grid_label,
+                "Mode": mode,
+                "BG": bg_type,
+                "Stretch": float(stretch_val) if stretch_val is not None else 1.0,
+                "Seed": int(seed_val) if seed_val is not None else -1,
+                "Recipe": recipe,
+                "Size": format_bytes(stat.st_size),
+                "Updated": datetime.datetime.fromtimestamp(stat.st_mtime).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                "Raw Path": str(raw_path),
+                "Nf Path": str(nf_path) if nf_path.exists() else "",
+                "Step Stem": str(stem_path),
+                "Base Stem": out_base,
+                "NZ": int(nz),
+                "NY": int(ny),
+                "NX": int(nx),
+                "Mtime": stat.st_mtime,
+            }
+        )
+
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame(records)
 
 
 def render_output_downloads(csv_path: str) -> None:
@@ -247,6 +364,8 @@ def get_preview_cache_stats() -> dict[str, int | str]:
     total_size = 0
     files = 0
     for path in _preview_cache_files():
+        if path.name == QUEUE_STATE_FILENAME:
+            continue
         try:
             total_size += path.stat().st_size
             files += 1
@@ -263,6 +382,8 @@ def clear_preview_cache() -> tuple[int, int]:
     removed_files = 0
     removed_bytes = 0
     for path in _preview_cache_files():
+        if path.name == QUEUE_STATE_FILENAME:
+            continue
         try:
             size = path.stat().st_size
             path.unlink()
@@ -289,6 +410,8 @@ def enforce_preview_cache_limits(
     removed_bytes = 0
     remaining: list[tuple[float, int, Path]] = []
     for path in _preview_cache_files():
+        if path.name == QUEUE_STATE_FILENAME:
+            continue
         try:
             stat = path.stat()
         except OSError:
@@ -429,6 +552,161 @@ def summarize_grid_quick(final_grid: np.ndarray) -> dict[str, object]:
     }
 
 
+def _greedy_merge_2d_mask(slice_2d: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Merge adjacent True cells in a 2D boolean slice into maximal rectangles (r0, r1, c0, c1)."""
+    H, W = slice_2d.shape
+    rects: list[tuple[int, int, int, int]] = []
+    active: dict[tuple[int, int], tuple[int, int]] = {}
+    padded = np.empty(W + 2, dtype=np.bool_)
+    padded[0] = False
+    padded[-1] = False
+
+    for r in range(H):
+        row = slice_2d[r]
+        if not row.any():
+            if active:
+                for (c0, c1), (r0, r1) in active.items():
+                    rects.append((r0, r1, c0, c1))
+                active.clear()
+            continue
+        padded[1:-1] = row
+        diffs = np.flatnonzero(padded[1:] != padded[:-1])
+        starts = diffs[0::2]
+        ends = diffs[1::2]
+        new_active: dict[tuple[int, int], tuple[int, int]] = {}
+        for c0, c1 in zip(starts.tolist(), ends.tolist()):
+            key = (c0, c1)
+            if key in active:
+                r0, _ = active.pop(key)
+                new_active[key] = (r0, r + 1)
+            else:
+                new_active[key] = (r, r + 1)
+        for (c0, c1), (r0, r1) in active.items():
+            rects.append((r0, r1, c0, c1))
+        active = new_active
+
+    for (c0, c1), (r0, r1) in active.items():
+        rects.append((r0, r1, c0, c1))
+    return rects
+
+
+def extract_voxel_box_mesh(
+    mask: np.ndarray,
+    *,
+    cap_boundaries: bool = True,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """
+    Build a lightweight axis-aligned voxel-cube surface mesh using exposed-face culling
+    and 2D greedy quad merging. Coordinates span [0, nz] x [0, ny] x [0, nx] in (Z, Y, X).
+    """
+    if not np.any(mask):
+        return None
+    if not cap_boundaries and mask.all():
+        return None
+
+    pad_val = False if cap_boundaries else True
+    p = np.pad(mask, 1, mode="constant", constant_values=pad_val)
+    c = p[1:-1, 1:-1, 1:-1]
+
+    directions = (
+        (c & (~p[2:, 1:-1, 1:-1]), 0, +1),  # +Z
+        (c & (~p[:-2, 1:-1, 1:-1]), 0, -1),  # -Z
+        (c & (~p[1:-1, 2:, 1:-1]), 1, +1),  # +Y
+        (c & (~p[1:-1, :-2, 1:-1]), 1, -1),  # -Y
+        (c & (~p[1:-1, 1:-1, 2:]), 2, +1),  # +X
+        (c & (~p[1:-1, 1:-1, :-2]), 2, -1),  # -X
+    )
+
+    quad_verts: list[np.ndarray] = []
+    quad_faces: list[np.ndarray] = []
+    v_offset = 0
+
+    for fmask, axis, side in directions:
+        if not fmask.any():
+            continue
+
+        coords_list: list[tuple[int, int, int, int, int]] = []
+        if axis == 0:
+            for s in np.flatnonzero(fmask.any(axis=(1, 2))).tolist():
+                zf = s + (1 if side > 0 else 0)
+                for r0, r1, c0, c1 in _greedy_merge_2d_mask(fmask[s]):
+                    coords_list.append((zf, r0, r1, c0, c1))
+            if not coords_list:
+                continue
+            arr = np.asarray(coords_list, dtype=np.float32)
+            zf, y0, y1, x0, x1 = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+            n = len(arr)
+            verts = np.empty((n * 4, 3), dtype=np.float32)
+            if side > 0:
+                verts[0::4] = np.stack([zf, y0, x0], axis=1)
+                verts[1::4] = np.stack([zf, y0, x1], axis=1)
+                verts[2::4] = np.stack([zf, y1, x1], axis=1)
+                verts[3::4] = np.stack([zf, y1, x0], axis=1)
+            else:
+                verts[0::4] = np.stack([zf, y0, x0], axis=1)
+                verts[1::4] = np.stack([zf, y1, x0], axis=1)
+                verts[2::4] = np.stack([zf, y1, x1], axis=1)
+                verts[3::4] = np.stack([zf, y0, x1], axis=1)
+        elif axis == 1:
+            for s in np.flatnonzero(fmask.any(axis=(0, 2))).tolist():
+                yf = s + (1 if side > 0 else 0)
+                for r0, r1, c0, c1 in _greedy_merge_2d_mask(fmask[:, s, :]):
+                    coords_list.append((yf, r0, r1, c0, c1))
+            if not coords_list:
+                continue
+            arr = np.asarray(coords_list, dtype=np.float32)
+            yf, z0, z1, x0, x1 = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+            n = len(arr)
+            verts = np.empty((n * 4, 3), dtype=np.float32)
+            if side > 0:
+                verts[0::4] = np.stack([z0, yf, x0], axis=1)
+                verts[1::4] = np.stack([z1, yf, x0], axis=1)
+                verts[2::4] = np.stack([z1, yf, x1], axis=1)
+                verts[3::4] = np.stack([z0, yf, x1], axis=1)
+            else:
+                verts[0::4] = np.stack([z0, yf, x0], axis=1)
+                verts[1::4] = np.stack([z0, yf, x1], axis=1)
+                verts[2::4] = np.stack([z1, yf, x1], axis=1)
+                verts[3::4] = np.stack([z1, yf, x0], axis=1)
+        else:
+            for s in np.flatnonzero(fmask.any(axis=(0, 1))).tolist():
+                xf = s + (1 if side > 0 else 0)
+                for r0, r1, c0, c1 in _greedy_merge_2d_mask(fmask[:, :, s]):
+                    coords_list.append((xf, r0, r1, c0, c1))
+            if not coords_list:
+                continue
+            arr = np.asarray(coords_list, dtype=np.float32)
+            xf, z0, z1, y0, y1 = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+            n = len(arr)
+            verts = np.empty((n * 4, 3), dtype=np.float32)
+            if side > 0:
+                verts[0::4] = np.stack([z0, y0, xf], axis=1)
+                verts[1::4] = np.stack([z0, y1, xf], axis=1)
+                verts[2::4] = np.stack([z1, y1, xf], axis=1)
+                verts[3::4] = np.stack([z1, y0, xf], axis=1)
+            else:
+                verts[0::4] = np.stack([z0, y0, xf], axis=1)
+                verts[1::4] = np.stack([z1, y0, xf], axis=1)
+                verts[2::4] = np.stack([z1, y1, xf], axis=1)
+                verts[3::4] = np.stack([z0, y1, xf], axis=1)
+
+        base = np.arange(n, dtype=np.int32) * 4 + v_offset
+        tris = np.empty((n * 2, 3), dtype=np.int32)
+        tris[0::2, 0] = base
+        tris[0::2, 1] = base + 1
+        tris[0::2, 2] = base + 2
+        tris[1::2, 0] = base
+        tris[1::2, 1] = base + 2
+        tris[1::2, 2] = base + 3
+        quad_verts.append(verts)
+        quad_faces.append(tris)
+        v_offset += n * 4
+
+    if not quad_verts:
+        return None
+    return np.vstack(quad_verts), np.vstack(quad_faces)
+
+
 @st.cache_data(show_spinner=False, ttl="1h", max_entries=32)
 def _extract_phase_mesh_cached(
     raw_path: str,
@@ -441,11 +719,28 @@ def _extract_phase_mesh_cached(
     stride: int,
     cap_boundaries: bool,
     mesh_step: int,
+    surface_style: str = SURFACE_STYLE_SMOOTH,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Extract a cached triangle mesh for a single phase within an ROI and stride."""
     final_grid = load_raw_voxel_grid(raw_path, nz, ny, nx, file_mtime_ns)
     z0, z1, y0, y1, x0, x1 = roi_bounds
     step = max(1, int(stride))
+    m_step = max(1, int(mesh_step))
+
+    if surface_style == SURFACE_STYLE_VOXEL:
+        eff_step = step * m_step
+        sub = final_grid[z0:z1:eff_step, y0:y1:eff_step, x0:x1:eff_step]
+        mask = sub == int(phase_id)
+        box_mesh = extract_voxel_box_mesh(mask, cap_boundaries=cap_boundaries)
+        if box_mesh is None:
+            return None
+        verts, faces = box_mesh
+        verts_world = np.empty_like(verts, dtype=np.float32)
+        verts_world[:, 0] = np.minimum(z0 + verts[:, 0] * eff_step, float(z1))
+        verts_world[:, 1] = np.minimum(y0 + verts[:, 1] * eff_step, float(y1))
+        verts_world[:, 2] = np.minimum(x0 + verts[:, 2] * eff_step, float(x1))
+        return verts_world, faces
+
     sub = final_grid[z0:z1:step, y0:y1:step, x0:x1:step]
     mask = sub == int(phase_id)
 
@@ -454,7 +749,6 @@ def _extract_phase_mesh_cached(
     if not cap_boundaries and (mask.all() or min(mask.shape) < 2):
         return None
 
-    m_step = max(1, int(mesh_step))
     if cap_boundaries:
         vol = np.pad(mask, pad_width=1, mode="constant", constant_values=False)
         if min(vol.shape) <= m_step + 1:
@@ -475,11 +769,10 @@ def _extract_phase_mesh_cached(
             mask.astype(np.float32), level=0.5, step_size=m_step
         )
 
-    # Map sub-grid coordinates back to full voxel space (Z, Y, X)
     verts_world = np.empty_like(verts, dtype=np.float32)
-    verts_world[:, 0] = z0 + verts[:, 0] * step
-    verts_world[:, 1] = y0 + verts[:, 1] * step
-    verts_world[:, 2] = x0 + verts[:, 2] * step
+    verts_world[:, 0] = np.round(z0 + verts[:, 0] * step, 2)
+    verts_world[:, 1] = np.round(y0 + verts[:, 1] * step, 2)
+    verts_world[:, 2] = np.round(x0 + verts[:, 2] * step, 2)
     return verts_world, faces.astype(np.int32, copy=False)
 
 
@@ -580,8 +873,8 @@ def compute_preview_roi_and_stride(
     nx: int,
     *,
     view_mode: str = "Full RVE",
-    max_render_dim: int = 100,
-    crop_size: int = 96,
+    max_render_dim: int = 80,
+    crop_size: int = 80,
     crop_center_pct: tuple[float, float, float] = (50.0, 50.0, 50.0),
 ) -> tuple[tuple[int, int, int, int, int, int], int]:
     """Compute (z0, z1, y0, y1, x0, x1) ROI bounds and integer stride."""
@@ -612,9 +905,10 @@ def build_advanced_3d_figure(
     file_mtime_ns: int,
     *,
     selected_phases: Iterable[int],
+    surface_style: str = SURFACE_STYLE_SMOOTH,
     view_mode: str = "Full RVE",
-    max_render_dim: int = 100,
-    crop_size: int = 96,
+    max_render_dim: int = 80,
+    crop_size: int = 80,
     crop_center_pct: tuple[float, float, float] = (50.0, 50.0, 50.0),
     cap_boundaries: bool = True,
     mesh_step: int = 1,
@@ -625,9 +919,11 @@ def build_advanced_3d_figure(
     show_rve_box: bool = True,
     slice_overlay: tuple[str, int] | None = None,
     camera_preset: str = "Isometric (Z up)",
-    height: int = 520,
+    enable_hover: bool = False,
+    triangle_budget: int = 220000,
+    height: int = 560,
 ) -> tuple[go.Figure | None, dict[str, object]]:
-    """Build an interactive, multi-phase Plotly 3D figure with cached per-phase meshes."""
+    """Build an interactive, multi-phase Plotly 3D figure with WebGL stability safeguards."""
     roi_bounds, stride = compute_preview_roi_and_stride(
         nz,
         ny,
@@ -645,30 +941,70 @@ def build_advanced_3d_figure(
         key=lambda pid: (0 if pid >= 4 else (1 if pid in (2, 3) else 2), pid),
     )
 
+    effective_mesh_step = max(1, int(mesh_step))
+    auto_decimated = False
+    is_voxel = surface_style == SURFACE_STYLE_VOXEL
+
+    def _collect_meshes(m_step: int) -> list[tuple[int, np.ndarray, np.ndarray]]:
+        collected: list[tuple[int, np.ndarray, np.ndarray]] = []
+        for pid in ordered_phases:
+            mesh = _extract_phase_mesh_cached(
+                raw_path,
+                nz,
+                ny,
+                nx,
+                file_mtime_ns,
+                pid,
+                roi_bounds,
+                stride,
+                cap_boundaries,
+                m_step,
+                surface_style,
+            )
+            if mesh is not None and len(mesh[1]) > 0:
+                collected.append((pid, mesh[0], mesh[1]))
+        return collected
+
+    phase_meshes = _collect_meshes(effective_mesh_step)
+    total_triangles = sum(int(len(faces)) for _, _, faces in phase_meshes)
+
+    # WebGL crash guard: if mesh exceeds triangle budget at step=1, automatically step down once
+    if (
+        triangle_budget > 0
+        and effective_mesh_step == 1
+        and total_triangles > int(triangle_budget)
+    ):
+        decimated = _collect_meshes(2)
+        if decimated:
+            phase_meshes = decimated
+            effective_mesh_step = 2
+            auto_decimated = True
+
     traces: list[go.BaseTraceType] = []
     total_vertices = 0
     total_triangles = 0
     rendered_phases: list[int] = []
 
-    for pid in ordered_phases:
-        mesh = _extract_phase_mesh_cached(
-            raw_path,
-            nz,
-            ny,
-            nx,
-            file_mtime_ns,
-            pid,
-            roi_bounds,
-            stride,
-            cap_boundaries,
-            mesh_step,
-        )
-        if mesh is None:
-            continue
-        verts_world, faces = mesh
-        if len(faces) == 0:
-            continue
+    use_flat = True if is_voxel else bool(flatshading)
+    lighting_cfg = (
+        {
+            "ambient": 0.55,
+            "diffuse": 0.78,
+            "specular": 0.12,
+            "roughness": 0.75,
+            "fresnel": 0.08,
+        }
+        if is_voxel
+        else {
+            "ambient": 0.45,
+            "diffuse": 0.80,
+            "specular": 0.25,
+            "roughness": 0.45,
+            "fresnel": 0.15,
+        }
+    )
 
+    for pid, verts_world, faces in phase_meshes:
         if pid >= 4:
             opacity = float(filler_opacity)
         elif pid in (2, 3):
@@ -676,37 +1012,35 @@ def build_advanced_3d_figure(
         else:
             opacity = float(matrix_opacity)
 
-        traces.append(
-            go.Mesh3d(
-                x=verts_world[:, 2],
-                y=verts_world[:, 1],
-                z=verts_world[:, 0],
-                i=faces[:, 0],
-                j=faces[:, 1],
-                k=faces[:, 2],
-                color=get_phase_color(pid),
-                opacity=opacity,
-                flatshading=bool(flatshading),
-                lighting={
-                    "ambient": 0.45,
-                    "diffuse": 0.80,
-                    "specular": 0.25,
-                    "roughness": 0.45,
-                    "fresnel": 0.15,
-                },
-                lightposition={
-                    "x": float(nx) * 1.5,
-                    "y": -float(ny),
-                    "z": float(nz) * 2.2,
-                },
-                name=get_phase_label(pid),
-                showlegend=True,
-                hovertemplate=(
-                    f"<b>{get_phase_label(pid)}</b><br>"
-                    "X: %{x:.1f}, Y: %{y:.1f}, Z: %{z:.1f}<extra></extra>"
-                ),
+        mesh_kwargs: dict[str, object] = {
+            "x": verts_world[:, 2],
+            "y": verts_world[:, 1],
+            "z": verts_world[:, 0],
+            "i": faces[:, 0],
+            "j": faces[:, 1],
+            "k": faces[:, 2],
+            "color": get_phase_color(pid),
+            "opacity": opacity,
+            "flatshading": use_flat,
+            "lighting": lighting_cfg,
+            "lightposition": {
+                "x": float(nx) * 1.6,
+                "y": -float(ny) * 1.2,
+                "z": float(nz) * 2.2,
+            },
+            "name": get_phase_label(pid),
+            "showlegend": True,
+        }
+        if enable_hover:
+            mesh_kwargs["hovertemplate"] = (
+                f"<b>{get_phase_label(pid)}</b><br>"
+                "X: %{x:.1f}, Y: %{y:.1f}, Z: %{z:.1f}<extra></extra>"
             )
-        )
+        else:
+            # Disabling picking pass dramatically lowers WebGL GPU memory & crash risk during orbit
+            mesh_kwargs["hoverinfo"] = "skip"
+
+        traces.append(go.Mesh3d(**mesh_kwargs))
         total_vertices += int(len(verts_world))
         total_triangles += int(len(faces))
         rendered_phases.append(pid)
@@ -714,7 +1048,9 @@ def build_advanced_3d_figure(
     stats: dict[str, object] = {
         "roi_bounds": roi_bounds,
         "stride": stride,
-        "mesh_step": int(mesh_step),
+        "mesh_step": effective_mesh_step,
+        "surface_style": surface_style,
+        "auto_decimated": auto_decimated,
         "vertices": total_vertices,
         "triangles": total_triangles,
         "rendered_phases": rendered_phases,
@@ -776,8 +1112,9 @@ def build_advanced_3d_figure(
             "zaxis": {"range": z_range, "title": "Z (vx)", "showbackground": False},
             "camera": camera,
         },
-        uirevision=camera_preset,
-        margin={"l": 0, "r": 0, "b": 0, "t": 10},
+        paper_bgcolor="rgba(148, 163, 184, 0.06)",
+        uirevision=f"{camera_preset}_{surface_style}",
+        margin={"l": 4, "r": 4, "b": 4, "t": 34},
         height=height,
         legend={
             "orientation": "h",
@@ -788,6 +1125,147 @@ def build_advanced_3d_figure(
         },
     )
     return fig, stats
+
+
+def build_3d_html_export(
+    fig: go.Figure,
+    *,
+    title: str,
+    subtitle: str = "",
+    legend_html: str = "",
+) -> str:
+    """Export a responsive, tall-viewport standalone HTML page with a clear framed canvas."""
+    export_fig = copy.deepcopy(fig)
+    export_fig.update_layout(
+        autosize=True,
+        height=None,
+        paper_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 6, "r": 6, "b": 6, "t": 40},
+    )
+    plot_div = export_fig.to_html(
+        include_plotlyjs="cdn",
+        full_html=False,
+        default_width="100%",
+        default_height="100%",
+        config={
+            "responsive": True,
+            "displaylogo": False,
+        },
+    )
+    safe_title = html_lib.escape(title)
+    safe_sub = html_lib.escape(subtitle)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{safe_title}</title>
+<style>
+  :root {{
+    --bg: #f8fafc;
+    --panel: #ffffff;
+    --text: #0f172a;
+    --muted: #475569;
+    --border: #64748b;
+    --canvas-bg: rgba(148, 163, 184, 0.07);
+  }}
+  body.dark {{
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --border: #64748b;
+    --canvas-bg: rgba(148, 163, 184, 0.09);
+  }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  .page {{
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+    padding: 12px 16px 16px 16px;
+    box-sizing: border-box;
+    gap: 10px;
+  }}
+  .header {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border: 1px solid rgba(100, 116, 139, 0.35);
+    border-radius: 10px;
+  }}
+  .title-block h1 {{
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 600;
+  }}
+  .title-block p {{
+    margin: 2px 0 0 0;
+    font-size: 0.82rem;
+    color: var(--muted);
+  }}
+  .controls {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }}
+  .theme-btn {{
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(100, 116, 139, 0.5);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.82rem;
+  }}
+  .viewport-frame {{
+    flex: 1 1 auto;
+    width: 100%;
+    height: calc(100vh - 125px);
+    min-height: 760px;
+    border: 2px solid var(--border);
+    border-radius: 10px;
+    background: var(--canvas-bg);
+    box-sizing: border-box;
+    overflow: hidden;
+    position: relative;
+  }}
+  .viewport-frame > div,
+  .viewport-frame .plotly-graph-div {{
+    width: 100% !important;
+    height: 100% !important;
+  }}
+</style>
+</head>
+<body>
+  <div class="page">
+    <div class="header">
+      <div class="title-block">
+        <h1>{safe_title}</h1>
+        <p>{safe_sub}</p>
+      </div>
+      <div class="controls">
+        {legend_html}
+        <button class="theme-btn" onclick="document.body.classList.toggle('dark')">Toggle Dark/Light</button>
+      </div>
+    </div>
+    <div class="viewport-frame">
+      {plot_div}
+    </div>
+  </div>
+</body>
+</html>
+"""
 
 
 def build_2d_slice_figure(
@@ -838,8 +1316,24 @@ def build_2d_slice_figure(
         )
     )
     fig.update_layout(
-        xaxis={"title": x_title, "constrain": "domain"},
-        yaxis={"title": y_title, "scaleanchor": "x", "scaleratio": 1},
+        xaxis={
+            "title": x_title,
+            "constrain": "domain",
+            "showline": True,
+            "mirror": True,
+            "linewidth": 1.5,
+            "linecolor": "#64748b",
+        },
+        yaxis={
+            "title": y_title,
+            "scaleanchor": "x",
+            "scaleratio": 1,
+            "showline": True,
+            "mirror": True,
+            "linewidth": 1.5,
+            "linecolor": "#64748b",
+        },
+        paper_bgcolor="rgba(148, 163, 184, 0.06)",
         margin={"l": 10, "r": 10, "b": 10, "t": 10},
         height=height,
     )
@@ -869,7 +1363,7 @@ def load_and_generate_3d_figure(
     ny: int,
     nx: int,
     file_mtime_ns: int,
-    max_preview_dim: int = 100,
+    max_preview_dim: int = 80,
 ) -> tuple[go.Figure | None, np.ndarray]:
     """Legacy-compatible helper used by streamlit_importer.py."""
     final_grid = load_raw_voxel_grid(raw_path, nz, ny, nx, file_mtime_ns)
@@ -892,6 +1386,7 @@ def load_and_generate_3d_figure(
         cap_boundaries=True,
         filler_opacity=1.0,
         show_rve_box=True,
+        enable_hover=False,
         height=450,
     )
     return fig, final_grid
