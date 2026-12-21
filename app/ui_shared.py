@@ -68,7 +68,12 @@ CAMERA_PRESETS: dict[str, dict[str, dict[str, float]]] = {
 
 SURFACE_STYLE_SMOOTH = "Smooth (Isosurface)"
 SURFACE_STYLE_VOXEL = "Voxel (Box)"
-SURFACE_STYLES = [SURFACE_STYLE_SMOOTH, SURFACE_STYLE_VOXEL]
+SURFACE_STYLE_WEBGL2 = "Voxel (WebGL2 1:1)"
+SURFACE_STYLES = [
+    SURFACE_STYLE_WEBGL2,
+    SURFACE_STYLE_VOXEL,
+    SURFACE_STYLE_SMOOTH,
+]
 
 VOXEL_EDGE_CREASE = "Crease (90°)"
 VOXEL_EDGE_ALL = "All voxels"
@@ -596,6 +601,110 @@ def load_raw_voxel_grid(
             f"RAW size mismatch: expected {expected_size} bytes, got {actual_size} bytes."
         )
     return np.fromfile(path, dtype=np.uint8).reshape((int(nz), int(ny), int(nx)))
+
+
+@st.cache_data(show_spinner=False, ttl="1h", max_entries=6)
+def get_encoded_voxel_grid_cached(
+    raw_path: str,
+    nz: int,
+    ny: int,
+    nx: int,
+    file_mtime_ns: int,
+) -> tuple[str, int]:
+    """Load and gzip+base64 encode the full 1:1 uint8 grid once per file mtime for WebGL2 DDA."""
+    try:
+        from app.webgl2_voxel import encode_voxel_grid_gzip_b64
+    except ModuleNotFoundError:
+        from webgl2_voxel import encode_voxel_grid_gzip_b64
+
+    final_grid = load_raw_voxel_grid(raw_path, nz, ny, nx, file_mtime_ns)
+    return encode_voxel_grid_gzip_b64(final_grid, compresslevel=4)
+
+
+def detect_streamlit_theme_mode() -> str:
+    """Detect active Streamlit Light/Dark theme ('dark', 'light', or 'auto')."""
+    try:
+        ctx = getattr(st, "context", None)
+        theme_obj = getattr(ctx, "theme", None)
+        theme_type = getattr(theme_obj, "type", None)
+        if isinstance(theme_type, str) and theme_type.lower() in ("dark", "light"):
+            return theme_type.lower()
+    except Exception:
+        pass
+    try:
+        if hasattr(st, "get_option"):
+            base = st.get_option("theme.base")
+            if isinstance(base, str) and base.lower() in ("dark", "light"):
+                return base.lower()
+    except Exception:
+        pass
+    return "auto"
+
+
+def build_webgl2_viewer_for_raw(
+    raw_path: str,
+    nz: int,
+    ny: int,
+    nx: int,
+    file_mtime_ns: int,
+    *,
+    present_phases: Iterable[int],
+    selected_phases: Iterable[int],
+    filler_opacity: float = 1.0,
+    interface_opacity: float = 0.65,
+    matrix_opacity: float = 0.25,
+    voxel_edge_mode: str = VOXEL_EDGE_CREASE,
+    voxel_edge_tone: str = VOXEL_EDGE_TONE_SOFT,
+    enable_ao: bool = True,
+    show_rve_box: bool = True,
+    slice_overlay: tuple[str, int] | None = None,
+    camera_preset: str = "Isometric (Z up)",
+    initial_clip: tuple[int, int, int, int, int, int] | None = None,
+    initial_theme: str | None = None,
+    title: str = "microsimflow 3D Voxel Viewer",
+    subtitle: str = "",
+    standalone: bool = False,
+    viewport_height_px: int = 680,
+) -> tuple[str, int]:
+    """Build the zero-dependency WebGL2 DDA viewer HTML and return (html_str, gz_bytes_len)."""
+    try:
+        from app.webgl2_voxel import build_webgl2_voxel_html
+    except ModuleNotFoundError:
+        from webgl2_voxel import build_webgl2_voxel_html
+
+    resolved_theme = initial_theme if initial_theme else detect_streamlit_theme_mode()
+    gz_b64, gz_len = get_encoded_voxel_grid_cached(
+        raw_path, nz, ny, nx, file_mtime_ns
+    )
+    phase_list = sorted({int(p) for p in present_phases})
+    phase_colors = {pid: get_phase_color(pid) for pid in phase_list}
+    phase_labels = {pid: get_phase_label(pid) for pid in phase_list}
+    html_str = build_webgl2_voxel_html(
+        gz_b64,
+        nz,
+        ny,
+        nx,
+        present_phases=phase_list,
+        selected_phases=selected_phases,
+        phase_colors=phase_colors,
+        phase_labels=phase_labels,
+        filler_opacity=filler_opacity,
+        interface_opacity=interface_opacity,
+        matrix_opacity=matrix_opacity,
+        voxel_edge_mode=voxel_edge_mode,
+        voxel_edge_tone=voxel_edge_tone,
+        enable_ao=enable_ao,
+        show_rve_box=show_rve_box,
+        slice_overlay=slice_overlay,
+        camera_preset=camera_preset,
+        initial_clip=initial_clip,
+        initial_theme=resolved_theme,
+        title=title,
+        subtitle=subtitle,
+        standalone=standalone,
+        viewport_height_px=viewport_height_px,
+    )
+    return html_str, gz_len
 
 
 def summarize_grid_quick(final_grid: np.ndarray) -> dict[str, object]:
@@ -1839,6 +1948,16 @@ def read_grid_shape(nf_path: str | None, fallback_grid: int) -> tuple[int, int, 
                 pass
     fallback = int(fallback_grid)
     return fallback, fallback, fallback
+
+
+def render_html_iframe(html_content: str, *, height: int = 600) -> None:
+    """Render an HTML document using st.iframe (with fallback for older Streamlit versions)."""
+    if hasattr(st, "iframe"):
+        st.iframe(html_content, height=height)
+    else:
+        import streamlit.components.v1 as components
+
+        components.html(html_content, height=height, scrolling=False)
 
 
 def parse_raw_shape(raw_shape: str) -> list[str]:

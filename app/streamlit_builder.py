@@ -28,6 +28,7 @@ try:
         SURFACE_STYLES,
         SURFACE_STYLE_SMOOTH,
         SURFACE_STYLE_VOXEL,
+        SURFACE_STYLE_WEBGL2,
         VOXEL_EDGE_CREASE,
         VOXEL_EDGE_MODES,
         VOXEL_EDGE_OFF,
@@ -37,6 +38,9 @@ try:
         build_3d_html_export,
         build_advanced_3d_figure,
         build_model_bundle_zip_bytes,
+        build_webgl2_viewer_for_raw,
+        compute_preview_roi_and_stride,
+        format_bytes,
         clean_console_log,
         enforce_preview_cache_limits,
         ensure_project_dir,
@@ -46,6 +50,7 @@ try:
         load_raw_voxel_grid,
         read_grid_shape,
         render_csv_dashboard,
+        render_html_iframe,
         render_output_downloads,
         render_phase_legend_html,
         render_preview_cache_controls,
@@ -68,6 +73,7 @@ except ModuleNotFoundError:
         SURFACE_STYLES,
         SURFACE_STYLE_SMOOTH,
         SURFACE_STYLE_VOXEL,
+        SURFACE_STYLE_WEBGL2,
         VOXEL_EDGE_CREASE,
         VOXEL_EDGE_MODES,
         VOXEL_EDGE_OFF,
@@ -77,6 +83,9 @@ except ModuleNotFoundError:
         build_3d_html_export,
         build_advanced_3d_figure,
         build_model_bundle_zip_bytes,
+        build_webgl2_viewer_for_raw,
+        compute_preview_roi_and_stride,
+        format_bytes,
         clean_console_log,
         enforce_preview_cache_limits,
         ensure_project_dir,
@@ -86,6 +95,7 @@ except ModuleNotFoundError:
         load_raw_voxel_grid,
         read_grid_shape,
         render_csv_dashboard,
+        render_html_iframe,
         render_output_downloads,
         render_phase_legend_html,
         render_preview_cache_controls,
@@ -1041,7 +1051,7 @@ def render_model_viewer(
         st.markdown(legend_html, unsafe_allow_html=True)
 
         # --- Primary 3D Controls ---
-        ctrl_row1_c1, ctrl_row1_c2, ctrl_row1_c3 = st.columns([2.0, 1.2, 1.1])
+        ctrl_row1_c1, ctrl_row1_c2 = st.columns([1.9, 1.8])
         default_visible = [p for p in present_phases if p >= 4]
         if not default_visible:
             default_visible = [p for p in present_phases if p == 1] or present_phases[:1]
@@ -1060,26 +1070,35 @@ def render_model_viewer(
                 st.segmented_control(
                     "3D surface style",
                     SURFACE_STYLES,
-                    default=SURFACE_STYLE_SMOOTH,
+                    default=SURFACE_STYLE_WEBGL2,
                     key=f"viz_style_{k_suf}",
+                    help=(
+                        "Voxel (WebGL2 1:1): zero-downsampling GPU raycaster (fastest for large RVEs). "
+                        "Voxel (Box) / Smooth: Plotly triangle meshes."
+                    ),
                 )
-                or SURFACE_STYLE_SMOOTH
+                or SURFACE_STYLE_WEBGL2
             )
-        with ctrl_row1_c3:
+
+        is_webgl2_style = surface_style == SURFACE_STYLE_WEBGL2
+        is_voxel_any = surface_style in (SURFACE_STYLE_VOXEL, SURFACE_STYLE_WEBGL2)
+
+        ctrl_row2_c1, ctrl_row2_c2, ctrl_row2_c3, ctrl_row2_c4 = st.columns(
+            [1.1, 1.1, 1.5, 1.0]
+        )
+        with ctrl_row2_c1:
             voxel_edge_mode = (
                 st.segmented_control(
                     "Voxel edges",
                     VOXEL_EDGE_MODES,
                     default=VOXEL_EDGE_CREASE,
-                    disabled=(surface_style != SURFACE_STYLE_VOXEL),
+                    disabled=(not is_voxel_any),
                     key=f"viz_edges_{k_suf}",
-                    help="Highlight 90° crease corners or all unit-voxel borders in Voxel (Box) style.",
+                    help="Highlight 90° crease corners or all unit-voxel borders.",
                 )
                 or VOXEL_EDGE_CREASE
             )
-
-        ctrl_row2_c1, ctrl_row2_c2, ctrl_row2_c3 = st.columns([1.2, 1.8, 1.0])
-        with ctrl_row2_c1:
+        with ctrl_row2_c2:
             view_mode = (
                 st.segmented_control(
                     "3D view mode",
@@ -1089,33 +1108,39 @@ def render_model_viewer(
                 )
                 or "Full RVE"
             )
-        with ctrl_row2_c2:
+        with ctrl_row2_c3:
             max_render_dim = 80
             crop_size = 72
             crop_center_pct = (50.0, 50.0, 50.0)
             if view_mode == "Full RVE":
-                max_render_dim = int(
-                    st.slider(
-                        "Max 3D render resolution (lower = smoother camera & lower WebGL RAM)",
-                        min_value=40,
-                        max_value=144,
-                        value=min(80, max(40, max(nz, ny, nx))),
-                        step=8,
-                        key=f"viz_res_{k_suf}",
+                if is_webgl2_style:
+                    st.caption(
+                        f"Native 1:1 GPU raycast ({nx}×{ny}×{nz}, zero downsampling). "
+                        "Use the toolbar inside the 3D frame for live clip/AO/edges."
                     )
-                )
+                else:
+                    max_render_dim = int(
+                        st.slider(
+                            "Max Plotly resolution",
+                            min_value=40,
+                            max_value=144,
+                            value=min(80, max(40, max(nz, ny, nx))),
+                            step=8,
+                            key=f"viz_res_{k_suf}",
+                        )
+                    )
             else:
                 crop_size = int(
                     st.slider(
-                        "Detail crop box (vx, 1:1 full resolution)",
+                        "Detail crop box (vx, 1:1)",
                         min_value=24,
-                        max_value=min(128, max(24, max(nz, ny, nx))),
+                        max_value=min(160 if is_webgl2_style else 128, max(24, max(nz, ny, nx))),
                         value=min(72, max(24, min(nz, ny, nx))),
                         step=8,
                         key=f"viz_crop_sz_{k_suf}",
                     )
                 )
-        with ctrl_row2_c3:
+        with ctrl_row2_c4:
             camera_preset = st.selectbox(
                 "Camera preset",
                 list(CAMERA_PRESETS.keys()),
@@ -1144,7 +1169,7 @@ def render_model_viewer(
                     1.0,
                     0.05,
                     key=f"viz_op_f_{k_suf}",
-                    help="1.0 (opaque) avoids WebGL transparency sorting artifacts.",
+                    help="1.0 (opaque) avoids transparency sorting artifacts.",
                 )
             )
             interface_opacity = float(
@@ -1169,7 +1194,13 @@ def render_model_viewer(
             )
             tg1, tg2, tg3, tg4 = st.columns(4)
             cap_boundaries = bool(
-                tg1.toggle("Cap cut faces", value=True, key=f"viz_cap_{k_suf}")
+                tg1.toggle(
+                    "Cap cut faces",
+                    value=True,
+                    disabled=is_webgl2_style,
+                    key=f"viz_cap_{k_suf}",
+                    help="WebGL2 1:1 automatically caps clip faces.",
+                )
             )
             show_rve_box = bool(
                 tg2.toggle("RVE wireframe", value=True, key=f"viz_box_{k_suf}")
@@ -1177,24 +1208,33 @@ def render_model_viewer(
             sync_slice_plane = bool(
                 tg3.toggle("Show 2D slice in 3D", value=True, key=f"viz_sync_{k_suf}")
             )
-            flatshading = bool(
-                tg4.toggle(
-                    "Flat shading",
-                    value=(surface_style == SURFACE_STYLE_VOXEL),
-                    disabled=(surface_style == SURFACE_STYLE_VOXEL),
-                    key=f"viz_flat_{k_suf}",
-                    help="Always enabled in Voxel (Box) style for crisp cube edges.",
+            if is_webgl2_style:
+                enable_voxel_ao = bool(
+                    tg4.toggle(
+                        "Voxel Ambient Occlusion",
+                        value=True,
+                        key=f"viz_ao_{k_suf}",
+                        help="Adds soft crevice shading between adjacent voxel blocks.",
+                    )
                 )
-            )
+                flatshading = True
+            else:
+                enable_voxel_ao = True
+                flatshading = bool(
+                    tg4.toggle(
+                        "Flat shading",
+                        value=(surface_style == SURFACE_STYLE_VOXEL),
+                        disabled=(surface_style == SURFACE_STYLE_VOXEL),
+                        key=f"viz_flat_{k_suf}",
+                        help="Always enabled in Voxel (Box) style for crisp cube edges.",
+                    )
+                )
             pf1, pf2, pf3, pf4 = st.columns([1.2, 1.0, 1.1, 1.1])
             voxel_edge_tone = pf1.selectbox(
                 "Voxel edge tone",
                 VOXEL_EDGE_TONES,
                 index=0,
-                disabled=(
-                    surface_style != SURFACE_STYLE_VOXEL
-                    or voxel_edge_mode == VOXEL_EDGE_OFF
-                ),
+                disabled=(not is_voxel_any or voxel_edge_mode == VOXEL_EDGE_OFF),
                 key=f"viz_edge_tone_{k_suf}",
                 help=(
                     "Soft (Bright): clean zoomed-out look. "
@@ -1203,26 +1243,29 @@ def render_model_viewer(
                 ),
             )
             mesh_quality = pf2.selectbox(
-                "Mesh step",
+                "Mesh step (Plotly)",
                 [1, 2],
                 index=0,
+                disabled=is_webgl2_style,
                 format_func=lambda x: "1 (Fine)" if x == 1 else "2 (Fast / Light)",
                 key=f"viz_mstep_{k_suf}",
             )
             auto_budget = bool(
                 pf3.toggle(
-                    "WebGL triangle guard (220k)",
+                    "Plotly triangle guard (220k)",
                     value=True,
+                    disabled=is_webgl2_style,
                     key=f"viz_guard_{k_suf}",
-                    help="Automatically steps down mesh density if triangles exceed 220k to prevent browser WebGL crashes.",
+                    help="Automatically steps down Plotly mesh density if triangles exceed 220k.",
                 )
             )
             enable_hover = bool(
                 pf4.toggle(
-                    "3D hover tooltips (heavier)",
+                    "Plotly 3D hover (heavier)",
                     value=False,
+                    disabled=is_webgl2_style,
                     key=f"viz_hover_{k_suf}",
-                    help="Keep OFF for large models to prevent WebGL context loss during continuous camera orbiting.",
+                    help="Keep OFF for large models in Plotly mode.",
                 )
             )
 
@@ -1254,17 +1297,86 @@ def render_model_viewer(
                 final_grid,
                 axis=slice_axis,
                 slice_idx=slice_idx,
-                height=500,
+                height=580,
             )
             with st.container(border=True):
                 st.plotly_chart(fig_2d)
 
+        fig_3d = None
+        mesh_stats: dict[str, object] = {}
+        webgl2_export_html: str | None = None
+
         with col_3d:
             st.markdown("**3D interactive microstructure**")
             if not selected_phases:
-                fig_3d = None
-                mesh_stats: dict[str, object] = {}
                 st.info("Select at least one phase above to render in 3D.")
+            elif is_webgl2_style:
+                clip_bounds = None
+                if view_mode == "Detail Crop":
+                    clip_bounds, _ = compute_preview_roi_and_stride(
+                        nz,
+                        ny,
+                        nx,
+                        view_mode="Detail Crop",
+                        crop_size=crop_size,
+                        crop_center_pct=crop_center_pct,
+                    )
+                subtitle_w2 = (
+                    f"Grid {nx}×{ny}×{nz} (1:1 Native Voxel DDA) | "
+                    f"Filler Vf: {float(quick['filler_total_fraction']) * 100:.2f}%"
+                )
+                with st.spinner("Packing 1:1 3D voxel texture for WebGL2..."):
+                    embed_html, gz_len = build_webgl2_viewer_for_raw(
+                        str(raw_path),
+                        nz,
+                        ny,
+                        nx,
+                        mtime_ns,
+                        present_phases=present_phases,
+                        selected_phases=selected_phases,
+                        filler_opacity=filler_opacity,
+                        interface_opacity=interface_opacity,
+                        matrix_opacity=matrix_opacity,
+                        voxel_edge_mode=voxel_edge_mode,
+                        voxel_edge_tone=voxel_edge_tone,
+                        enable_ao=enable_voxel_ao,
+                        show_rve_box=show_rve_box,
+                        slice_overlay=(slice_axis, slice_idx) if sync_slice_plane else None,
+                        camera_preset=camera_preset,
+                        initial_clip=clip_bounds,
+                        title=title_label,
+                        subtitle=subtitle_w2,
+                        standalone=False,
+                        viewport_height_px=680,
+                    )
+                    webgl2_export_html, _ = build_webgl2_viewer_for_raw(
+                        str(raw_path),
+                        nz,
+                        ny,
+                        nx,
+                        mtime_ns,
+                        present_phases=present_phases,
+                        selected_phases=selected_phases,
+                        filler_opacity=filler_opacity,
+                        interface_opacity=interface_opacity,
+                        matrix_opacity=matrix_opacity,
+                        voxel_edge_mode=voxel_edge_mode,
+                        voxel_edge_tone=voxel_edge_tone,
+                        enable_ao=enable_voxel_ao,
+                        show_rve_box=show_rve_box,
+                        slice_overlay=(slice_axis, slice_idx) if sync_slice_plane else None,
+                        camera_preset=camera_preset,
+                        initial_clip=clip_bounds,
+                        title=title_label,
+                        subtitle=subtitle_w2,
+                        standalone=True,
+                    )
+                render_html_iframe(embed_html, height=690)
+                st.caption(
+                    f"WebGL2 3D-Texture DDA (1:1 exact voxels, 0 triangles) | "
+                    f"Grid: {nx}×{ny}×{nz} | Compressed payload: {format_bytes(gz_len)} | "
+                    f"Distance-faded edges + Voxel AO"
+                )
             else:
                 with st.spinner("Building 3D mesh..."):
                     fig_3d, mesh_stats = build_advanced_3d_figure(
@@ -1292,7 +1404,7 @@ def render_model_viewer(
                         camera_preset=camera_preset,
                         enable_hover=enable_hover,
                         triangle_budget=220000 if auto_budget else 0,
-                        height=560,
+                        height=640,
                     )
                 if fig_3d is not None:
                     with st.container(border=True):
@@ -1310,19 +1422,19 @@ def render_model_viewer(
                     if mesh_stats.get("edges_skipped_budget"):
                         st.info(
                             "Voxel edge lines were skipped because the segment count exceeded the WebGL safety budget. "
-                            "Use 'Crease (90°)' or 'Detail Crop' to inspect edges up close.",
+                            "Switch to 'Voxel (WebGL2 1:1)' or 'Detail Crop' for edge rendering without limits.",
                             icon=":material/shield:",
                         )
                     if mesh_stats.get("auto_decimated"):
                         st.info(
-                            "WebGL triangle guard automatically used mesh_step=2 to keep camera orbiting stable. "
-                            "Use Detail Crop or Voxel (Box) style for crisp local inspection.",
+                            "Plotly triangle guard automatically used mesh_step=2 to keep camera orbiting stable. "
+                            "Switch to 'Voxel (WebGL2 1:1)' for full 1:1 resolution at 60 FPS.",
                             icon=":material/shield:",
                         )
                     elif tri_count > 250000:
                         st.warning(
-                            f"High triangle count ({tri_count:,}). Lower Max 3D render resolution, switch to Voxel (Box), "
-                            "or use Detail Crop to prevent browser WebGL crashes during continuous rotation.",
+                            f"High triangle count ({tri_count:,}). Switch to 'Voxel (WebGL2 1:1)' or lower "
+                            "Max Plotly resolution to prevent browser WebGL crashes during continuous rotation.",
                             icon=":material/warning:",
                         )
                 else:
@@ -1347,7 +1459,11 @@ def render_model_viewer(
 
         exp_col1, exp_col2, exp_col3, exp_col4 = st.columns(4)
         with exp_col1:
-            if fig_3d is not None:
+            if webgl2_export_html is not None:
+                html_3d_bytes = webgl2_export_html.encode("utf-8")
+                html_btn_label = "3D Offline HTML (WebGL2)"
+                html_ready = True
+            elif fig_3d is not None:
                 subtitle = (
                     f"Grid {nx}×{ny}×{nz} | Style: {mesh_stats.get('surface_style', surface_style)} | "
                     f"Filler Vf: {float(quick['filler_total_fraction']) * 100:.2f}% | "
@@ -1359,15 +1475,19 @@ def render_model_viewer(
                     subtitle=subtitle,
                     legend_html=legend_html,
                 ).encode("utf-8")
+                html_btn_label = "3D Interactive HTML"
+                html_ready = True
             else:
                 html_3d_bytes = b""
+                html_btn_label = "3D Interactive HTML"
+                html_ready = False
             st.download_button(
-                "3D Interactive HTML",
+                html_btn_label,
                 data=html_3d_bytes,
                 file_name=f"{Path(step_stem).name}_3d.html",
                 mime="text/html",
                 icon=":material/view_in_ar:",
-                disabled=fig_3d is None,
+                disabled=not html_ready,
                 width="stretch",
             )
         with exp_col2:
