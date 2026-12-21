@@ -28,6 +28,9 @@ try:
         SURFACE_STYLES,
         SURFACE_STYLE_SMOOTH,
         SURFACE_STYLE_VOXEL,
+        VOXEL_EDGE_CREASE,
+        VOXEL_EDGE_MODES,
+        VOXEL_EDGE_OFF,
         build_2d_slice_figure,
         build_3d_html_export,
         build_advanced_3d_figure,
@@ -63,6 +66,9 @@ except ModuleNotFoundError:
         SURFACE_STYLES,
         SURFACE_STYLE_SMOOTH,
         SURFACE_STYLE_VOXEL,
+        VOXEL_EDGE_CREASE,
+        VOXEL_EDGE_MODES,
+        VOXEL_EDGE_OFF,
         build_2d_slice_figure,
         build_3d_html_export,
         build_advanced_3d_figure,
@@ -1031,7 +1037,7 @@ def render_model_viewer(
         st.markdown(legend_html, unsafe_allow_html=True)
 
         # --- Primary 3D Controls ---
-        ctrl_row1_c1, ctrl_row1_c2 = st.columns([2.2, 1.4])
+        ctrl_row1_c1, ctrl_row1_c2, ctrl_row1_c3 = st.columns([2.0, 1.2, 1.1])
         default_visible = [p for p in present_phases if p >= 4]
         if not default_visible:
             default_visible = [p for p in present_phases if p == 1] or present_phases[:1]
@@ -1054,6 +1060,18 @@ def render_model_viewer(
                     key=f"viz_style_{k_suf}",
                 )
                 or SURFACE_STYLE_SMOOTH
+            )
+        with ctrl_row1_c3:
+            voxel_edge_mode = (
+                st.segmented_control(
+                    "Voxel edges",
+                    VOXEL_EDGE_MODES,
+                    default=VOXEL_EDGE_CREASE,
+                    disabled=(surface_style != SURFACE_STYLE_VOXEL),
+                    key=f"viz_edges_{k_suf}",
+                    help="Highlight 90° crease corners or all unit-voxel borders in Voxel (Box) style.",
+                )
+                or VOXEL_EDGE_CREASE
             )
 
         ctrl_row2_c1, ctrl_row2_c2, ctrl_row2_c3 = st.columns([1.2, 1.8, 1.0])
@@ -1238,6 +1256,7 @@ def render_model_viewer(
                         mtime_ns,
                         selected_phases=selected_phases,
                         surface_style=surface_style,
+                        voxel_edge_mode=voxel_edge_mode,
                         view_mode=view_mode,
                         max_render_dim=max_render_dim,
                         crop_size=crop_size,
@@ -1260,12 +1279,20 @@ def render_model_viewer(
                         st.plotly_chart(fig_3d)
                     roi = mesh_stats["roi_bounds"]
                     tri_count = int(mesh_stats["triangles"])
+                    edge_count = int(mesh_stats.get("edge_segments", 0))
+                    edge_info = f" | {edge_count:,} edge segs" if edge_count > 0 else ""
                     st.caption(
                         f"Style: {mesh_stats['surface_style']} | "
-                        f"{tri_count:,} triangles / {int(mesh_stats['vertices']):,} vertices "
+                        f"{tri_count:,} triangles / {int(mesh_stats['vertices']):,} vertices{edge_info} "
                         f"(stride={mesh_stats['stride']}, mesh_step={mesh_stats['mesh_step']}, "
                         f"ROI X:{roi[4]}-{roi[5]}, Y:{roi[2]}-{roi[3]}, Z:{roi[0]}-{roi[1]})"
                     )
+                    if mesh_stats.get("edges_skipped_budget"):
+                        st.info(
+                            "Voxel edge lines were skipped because the segment count exceeded the WebGL safety budget. "
+                            "Use 'Crease (90°)' or 'Detail Crop' to inspect edges up close.",
+                            icon=":material/shield:",
+                        )
                     if mesh_stats.get("auto_decimated"):
                         st.info(
                             "WebGL triangle guard automatically used mesh_step=2 to keep camera orbiting stable. "

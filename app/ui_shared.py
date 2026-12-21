@@ -70,6 +70,49 @@ SURFACE_STYLE_SMOOTH = "Smooth (Isosurface)"
 SURFACE_STYLE_VOXEL = "Voxel (Box)"
 SURFACE_STYLES = [SURFACE_STYLE_SMOOTH, SURFACE_STYLE_VOXEL]
 
+VOXEL_EDGE_CREASE = "Crease (90°)"
+VOXEL_EDGE_ALL = "All voxels"
+VOXEL_EDGE_OFF = "Off"
+VOXEL_EDGE_MODES = [VOXEL_EDGE_CREASE, VOXEL_EDGE_ALL, VOXEL_EDGE_OFF]
+
+# Per-direction shading for bright stacked-block appearance:
+# index order matches extract_voxel_box_mesh: 0:+Z, 1:-Z, 2:+Y, 3:-Y, 4:+X, 5:-X
+VOXEL_DIR_SHADE_PARAMS: tuple[tuple[float, float], ...] = (
+    (1.00, 0.28),  # 0: +Z (top face - brightest sunlit block top)
+    (0.78, 0.00),  # 1: -Z (bottom face - soft underside)
+    (0.89, 0.03),  # 2: +Y (back side)
+    (1.00, 0.09),  # 3: -Y (front-facing side)
+    (0.96, 0.03),  # 4: +X (right-facing side)
+    (0.84, 0.01),  # 5: -X (left-facing side)
+)
+
+
+def shade_hex_color(hex_color: str, factor: float = 1.0, lift: float = 0.0) -> str:
+    """Scale a #RRGGBB color and optionally lift it toward white (0..1)."""
+    h = hex_color.lstrip("#")
+    r = int(h[0:2], 16) * factor
+    g = int(h[2:4], 16) * factor
+    b = int(h[4:6], 16) * factor
+    if lift > 0.0:
+        r = r + (255.0 - r) * lift
+        g = g + (255.0 - g) * lift
+        b = b + (255.0 - b) * lift
+    ri = max(0, min(255, int(round(r))))
+    gi = max(0, min(255, int(round(g))))
+    bi = max(0, min(255, int(round(b))))
+    return f"#{ri:02x}{gi:02x}{bi:02x}"
+
+
+def get_voxel_face_palette(phase_id: int) -> tuple[str, ...]:
+    """Return 6 directional hex colors (+Z, -Z, +Y, -Y, +X, -X) for a phase."""
+    base = get_phase_color(phase_id)
+    return tuple(shade_hex_color(base, fac, lift) for fac, lift in VOXEL_DIR_SHADE_PARAMS)
+
+
+def get_voxel_edge_color(phase_id: int) -> str:
+    """Return a crisp darkened accent color matching the phase hue for voxel edges."""
+    return shade_hex_color(get_phase_color(phase_id), 0.42, 0.0)
+
 
 def get_phase_color(phase_id: int) -> str:
     pid = int(phase_id)
@@ -594,10 +637,12 @@ def extract_voxel_box_mesh(
     mask: np.ndarray,
     *,
     cap_boundaries: bool = True,
-) -> tuple[np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """
     Build a lightweight axis-aligned voxel-cube surface mesh using exposed-face culling
-    and 2D greedy quad merging. Coordinates span [0, nz] x [0, ny] x [0, nx] in (Z, Y, X).
+    and 2D greedy quad merging.
+    Returns (verts, faces, face_dir_ids) where verts are in (Z, Y, X) and face_dir_ids
+    encodes face orientation (0:+Z, 1:-Z, 2:+Y, 3:-Y, 4:+X, 5:-X) for crisp block shading.
     """
     if not np.any(mask):
         return None
@@ -609,19 +654,20 @@ def extract_voxel_box_mesh(
     c = p[1:-1, 1:-1, 1:-1]
 
     directions = (
-        (c & (~p[2:, 1:-1, 1:-1]), 0, +1),  # +Z
-        (c & (~p[:-2, 1:-1, 1:-1]), 0, -1),  # -Z
-        (c & (~p[1:-1, 2:, 1:-1]), 1, +1),  # +Y
-        (c & (~p[1:-1, :-2, 1:-1]), 1, -1),  # -Y
-        (c & (~p[1:-1, 1:-1, 2:]), 2, +1),  # +X
-        (c & (~p[1:-1, 1:-1, :-2]), 2, -1),  # -X
+        (c & (~p[2:, 1:-1, 1:-1]), 0, +1, 0),  # 0: +Z
+        (c & (~p[:-2, 1:-1, 1:-1]), 0, -1, 1),  # 1: -Z
+        (c & (~p[1:-1, 2:, 1:-1]), 1, +1, 2),  # 2: +Y
+        (c & (~p[1:-1, :-2, 1:-1]), 1, -1, 3),  # 3: -Y
+        (c & (~p[1:-1, 1:-1, 2:]), 2, +1, 4),  # 4: +X
+        (c & (~p[1:-1, 1:-1, :-2]), 2, -1, 5),  # 5: -X
     )
 
     quad_verts: list[np.ndarray] = []
     quad_faces: list[np.ndarray] = []
+    quad_dirs: list[np.ndarray] = []
     v_offset = 0
 
-    for fmask, axis, side in directions:
+    for fmask, axis, side, dir_id in directions:
         if not fmask.any():
             continue
 
@@ -700,11 +746,153 @@ def extract_voxel_box_mesh(
         tris[1::2, 2] = base + 3
         quad_verts.append(verts)
         quad_faces.append(tris)
+        quad_dirs.append(np.full(n * 2, dir_id, dtype=np.uint8))
         v_offset += n * 4
 
     if not quad_verts:
         return None
-    return np.vstack(quad_verts), np.vstack(quad_faces)
+    return np.vstack(quad_verts), np.vstack(quad_faces), np.concatenate(quad_dirs)
+
+
+def extract_voxel_edges(
+    mask: np.ndarray,
+    *,
+    cap_boundaries: bool = True,
+    edge_mode: str = VOXEL_EDGE_CREASE,
+    max_segments: int = 90000,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray] | None, int, bool]:
+    """
+    Extract collinear-merged voxel edge segments in local voxel coordinates (X, Y, Z).
+    - VOXEL_EDGE_CREASE: 90-degree silhouette / convex / concave crease edges only.
+    - VOXEL_EDGE_ALL: all exposed unit-voxel grid edges.
+    Returns ((xs, ys, zs) | None, total_segments, exceeded_budget).
+    """
+    if edge_mode == VOXEL_EDGE_OFF or not np.any(mask):
+        return None, 0, False
+    if not cap_boundaries and mask.all():
+        return None, 0, False
+
+    pad_val = False if cap_boundaries else True
+    p = np.pad(mask, 1, mode="constant", constant_values=pad_val)
+
+    def _edge_mask_from_4(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> np.ndarray:
+        cnt = a.astype(np.uint8) + b.astype(np.uint8) + c.astype(np.uint8) + d.astype(np.uint8)
+        if edge_mode == VOXEL_EDGE_ALL:
+            return (cnt >= 1) & (cnt <= 3)
+        return (cnt == 1) | (cnt == 3) | ((cnt == 2) & (a == d))
+
+    # X-edges: (nz+1, ny+1, nx)
+    ex = _edge_mask_from_4(
+        p[:-1, :-1, 1:-1], p[1:, :-1, 1:-1], p[:-1, 1:, 1:-1], p[1:, 1:, 1:-1]
+    )
+    # Y-edges: (nz+1, ny, nx+1)
+    ey = _edge_mask_from_4(
+        p[:-1, 1:-1, :-1], p[1:, 1:-1, :-1], p[:-1, 1:-1, 1:], p[1:, 1:-1, 1:]
+    )
+    # Z-edges: (nz, ny+1, nx+1)
+    ez = _edge_mask_from_4(
+        p[1:-1, :-1, :-1], p[1:-1, 1:, :-1], p[1:-1, :-1, 1:], p[1:-1, 1:, 1:]
+    )
+
+    def _merge_runs_last_axis(arr_3d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        a_dim, b_dim, l_dim = arr_3d.shape
+        padded = np.zeros((a_dim, b_dim, l_dim + 2), dtype=np.bool_)
+        padded[:, :, 1:-1] = arr_3d
+        sa, sb, s_idx = np.nonzero((~padded[:, :, :-1]) & padded[:, :, 1:])
+        _, _, e_idx = np.nonzero(padded[:, :, :-1] & (~padded[:, :, 1:]))
+        return sa, sb, s_idx, e_idx
+
+    xz, xy, xx0, xx1 = _merge_runs_last_axis(ex)
+    yz, yx, yy0, yy1 = _merge_runs_last_axis(np.transpose(ey, (0, 2, 1)))
+    zy, zx, zz0, zz1 = _merge_runs_last_axis(np.transpose(ez, (1, 2, 0)))
+
+    total_segs = int(len(xz) + len(yz) + len(zy))
+    if total_segs == 0:
+        return None, 0, False
+    if max_segments > 0 and total_segs > max_segments:
+        return None, total_segs, True
+
+    xs = np.full(total_segs * 3, np.nan, dtype=np.float32)
+    ys = np.full(total_segs * 3, np.nan, dtype=np.float32)
+    zs = np.full(total_segs * 3, np.nan, dtype=np.float32)
+
+    off = 0
+    nx_seg = len(xz)
+    if nx_seg:
+        sl = slice(off, off + nx_seg * 3, 3)
+        sl1 = slice(off + 1, off + nx_seg * 3, 3)
+        xs[sl] = xx0
+        xs[sl1] = xx1
+        ys[sl] = xy
+        ys[sl1] = xy
+        zs[sl] = xz
+        zs[sl1] = xz
+        off += nx_seg * 3
+
+    ny_seg = len(yz)
+    if ny_seg:
+        sl = slice(off, off + ny_seg * 3, 3)
+        sl1 = slice(off + 1, off + ny_seg * 3, 3)
+        xs[sl] = yx
+        xs[sl1] = yx
+        ys[sl] = yy0
+        ys[sl1] = yy1
+        zs[sl] = yz
+        zs[sl1] = yz
+        off += ny_seg * 3
+
+    nz_seg = len(zy)
+    if nz_seg:
+        sl = slice(off, off + nz_seg * 3, 3)
+        sl1 = slice(off + 1, off + nz_seg * 3, 3)
+        xs[sl] = zx
+        xs[sl1] = zx
+        ys[sl] = zy
+        ys[sl1] = zy
+        zs[sl] = zz0
+        zs[sl1] = zz1
+
+    return (xs, ys, zs), total_segs, False
+
+
+@st.cache_data(show_spinner=False, ttl="1h", max_entries=32)
+def _extract_phase_edges_cached(
+    raw_path: str,
+    nz: int,
+    ny: int,
+    nx: int,
+    file_mtime_ns: int,
+    phase_id: int,
+    roi_bounds: tuple[int, int, int, int, int, int],
+    stride: int,
+    cap_boundaries: bool,
+    mesh_step: int,
+    edge_mode: str,
+    max_segments: int = 90000,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray] | None, int, bool]:
+    """Extract cached world-coordinate voxel edge polylines for a single phase."""
+    if edge_mode == VOXEL_EDGE_OFF:
+        return None, 0, False
+    final_grid = load_raw_voxel_grid(raw_path, nz, ny, nx, file_mtime_ns)
+    z0, z1, y0, y1, x0, x1 = roi_bounds
+    eff_step = max(1, int(stride)) * max(1, int(mesh_step))
+    sub = final_grid[z0:z1:eff_step, y0:y1:eff_step, x0:x1:eff_step]
+    mask = sub == int(phase_id)
+    coords, n_segs, exceeded = extract_voxel_edges(
+        mask,
+        cap_boundaries=cap_boundaries,
+        edge_mode=edge_mode,
+        max_segments=max_segments,
+    )
+    if coords is None:
+        return None, n_segs, exceeded
+
+    xs, ys, zs = coords
+    # Map local voxel corner coordinates back to full world space, preserving NaN breaks
+    xs_w = np.where(np.isnan(xs), np.nan, np.minimum(x0 + xs * eff_step, float(x1))).astype(np.float32)
+    ys_w = np.where(np.isnan(ys), np.nan, np.minimum(y0 + ys * eff_step, float(y1))).astype(np.float32)
+    zs_w = np.where(np.isnan(zs), np.nan, np.minimum(z0 + zs * eff_step, float(z1))).astype(np.float32)
+    return (xs_w, ys_w, zs_w), n_segs, False
 
 
 @st.cache_data(show_spinner=False, ttl="1h", max_entries=32)
@@ -720,8 +908,8 @@ def _extract_phase_mesh_cached(
     cap_boundaries: bool,
     mesh_step: int,
     surface_style: str = SURFACE_STYLE_SMOOTH,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Extract a cached triangle mesh for a single phase within an ROI and stride."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
+    """Extract a cached triangle mesh (and optional face direction IDs) for a single phase."""
     final_grid = load_raw_voxel_grid(raw_path, nz, ny, nx, file_mtime_ns)
     z0, z1, y0, y1, x0, x1 = roi_bounds
     step = max(1, int(stride))
@@ -734,12 +922,12 @@ def _extract_phase_mesh_cached(
         box_mesh = extract_voxel_box_mesh(mask, cap_boundaries=cap_boundaries)
         if box_mesh is None:
             return None
-        verts, faces = box_mesh
+        verts, faces, face_dirs = box_mesh
         verts_world = np.empty_like(verts, dtype=np.float32)
         verts_world[:, 0] = np.minimum(z0 + verts[:, 0] * eff_step, float(z1))
         verts_world[:, 1] = np.minimum(y0 + verts[:, 1] * eff_step, float(y1))
         verts_world[:, 2] = np.minimum(x0 + verts[:, 2] * eff_step, float(x1))
-        return verts_world, faces
+        return verts_world, faces, face_dirs
 
     sub = final_grid[z0:z1:step, y0:y1:step, x0:x1:step]
     mask = sub == int(phase_id)
@@ -773,7 +961,7 @@ def _extract_phase_mesh_cached(
     verts_world[:, 0] = np.round(z0 + verts[:, 0] * step, 2)
     verts_world[:, 1] = np.round(y0 + verts[:, 1] * step, 2)
     verts_world[:, 2] = np.round(x0 + verts[:, 2] * step, 2)
-    return verts_world, faces.astype(np.int32, copy=False)
+    return verts_world, faces.astype(np.int32, copy=False), None
 
 
 def _make_box_wireframe_trace(
@@ -906,6 +1094,7 @@ def build_advanced_3d_figure(
     *,
     selected_phases: Iterable[int],
     surface_style: str = SURFACE_STYLE_SMOOTH,
+    voxel_edge_mode: str = VOXEL_EDGE_CREASE,
     view_mode: str = "Full RVE",
     max_render_dim: int = 80,
     crop_size: int = 80,
@@ -921,9 +1110,10 @@ def build_advanced_3d_figure(
     camera_preset: str = "Isometric (Z up)",
     enable_hover: bool = False,
     triangle_budget: int = 220000,
+    edge_segment_budget: int = 90000,
     height: int = 560,
 ) -> tuple[go.Figure | None, dict[str, object]]:
-    """Build an interactive, multi-phase Plotly 3D figure with WebGL stability safeguards."""
+    """Build an interactive, multi-phase Plotly 3D figure with bright block shading & WebGL safeguards."""
     roi_bounds, stride = compute_preview_roi_and_stride(
         nz,
         ny,
@@ -945,8 +1135,10 @@ def build_advanced_3d_figure(
     auto_decimated = False
     is_voxel = surface_style == SURFACE_STYLE_VOXEL
 
-    def _collect_meshes(m_step: int) -> list[tuple[int, np.ndarray, np.ndarray]]:
-        collected: list[tuple[int, np.ndarray, np.ndarray]] = []
+    def _collect_meshes(
+        m_step: int,
+    ) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None]]:
+        collected: list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None]] = []
         for pid in ordered_phases:
             mesh = _extract_phase_mesh_cached(
                 raw_path,
@@ -962,11 +1154,11 @@ def build_advanced_3d_figure(
                 surface_style,
             )
             if mesh is not None and len(mesh[1]) > 0:
-                collected.append((pid, mesh[0], mesh[1]))
+                collected.append((pid, mesh[0], mesh[1], mesh[2]))
         return collected
 
     phase_meshes = _collect_meshes(effective_mesh_step)
-    total_triangles = sum(int(len(faces)) for _, _, faces in phase_meshes)
+    total_triangles = sum(int(len(faces)) for _, _, faces, _ in phase_meshes)
 
     # WebGL crash guard: if mesh exceeds triangle budget at step=1, automatically step down once
     if (
@@ -983,28 +1175,38 @@ def build_advanced_3d_figure(
     traces: list[go.BaseTraceType] = []
     total_vertices = 0
     total_triangles = 0
+    total_edge_segments = 0
+    edges_skipped_budget = False
     rendered_phases: list[int] = []
 
     use_flat = True if is_voxel else bool(flatshading)
+    # Plotly gl-mesh3d interprets lightposition in camera/clip space (+x right, +y UP, z=0 front-mid).
+    # Positive y ensures top (+Z) faces are brightly lit instead of falling into shadow.
+    light_pos_cfg = {"x": 1000.0, "y": 2500.0, "z": 0.0}
     lighting_cfg = (
         {
-            "ambient": 0.55,
-            "diffuse": 0.78,
-            "specular": 0.12,
-            "roughness": 0.75,
-            "fresnel": 0.08,
+            # High ambient + baked directional facecolor keeps stacked voxel cubes bright
+            # and distinctly shaded from every camera angle without dark muddy shadows.
+            "ambient": 0.90,
+            "diffuse": 0.28,
+            "specular": 0.06,
+            "roughness": 0.65,
+            "fresnel": 0.04,
         }
         if is_voxel
         else {
-            "ambient": 0.45,
-            "diffuse": 0.80,
-            "specular": 0.25,
+            "ambient": 0.68,
+            "diffuse": 0.72,
+            "specular": 0.22,
             "roughness": 0.45,
-            "fresnel": 0.15,
+            "fresnel": 0.12,
         }
     )
 
-    for pid, verts_world, faces in phase_meshes:
+    edge_traces: list[go.Scatter3d] = []
+    remaining_edge_budget = int(edge_segment_budget) if edge_segment_budget > 0 else 0
+
+    for pid, verts_world, faces, face_dirs in phase_meshes:
         if pid >= 4:
             opacity = float(filler_opacity)
         elif pid in (2, 3):
@@ -1019,25 +1221,25 @@ def build_advanced_3d_figure(
             "i": faces[:, 0],
             "j": faces[:, 1],
             "k": faces[:, 2],
-            "color": get_phase_color(pid),
             "opacity": opacity,
             "flatshading": use_flat,
             "lighting": lighting_cfg,
-            "lightposition": {
-                "x": float(nx) * 1.6,
-                "y": -float(ny) * 1.2,
-                "z": float(nz) * 2.2,
-            },
+            "lightposition": light_pos_cfg,
             "name": get_phase_label(pid),
             "showlegend": True,
         }
+        if is_voxel and face_dirs is not None:
+            dir_palette = get_voxel_face_palette(pid)
+            mesh_kwargs["facecolor"] = [dir_palette[int(d)] for d in face_dirs.tolist()]
+        else:
+            mesh_kwargs["color"] = get_phase_color(pid)
+
         if enable_hover:
             mesh_kwargs["hovertemplate"] = (
                 f"<b>{get_phase_label(pid)}</b><br>"
                 "X: %{x:.1f}, Y: %{y:.1f}, Z: %{z:.1f}<extra></extra>"
             )
         else:
-            # Disabling picking pass dramatically lowers WebGL GPU memory & crash risk during orbit
             mesh_kwargs["hoverinfo"] = "skip"
 
         traces.append(go.Mesh3d(**mesh_kwargs))
@@ -1045,11 +1247,62 @@ def build_advanced_3d_figure(
         total_triangles += int(len(faces))
         rendered_phases.append(pid)
 
+        # Optional voxel edge emphasis (only for solid/semi-opaque phases so translucent matrix stays clean)
+        if (
+            is_voxel
+            and voxel_edge_mode != VOXEL_EDGE_OFF
+            and opacity >= 0.50
+            and not edges_skipped_budget
+        ):
+            per_phase_cap = remaining_edge_budget if edge_segment_budget > 0 else 0
+            edge_coords, n_segs, exceeded = _extract_phase_edges_cached(
+                raw_path,
+                nz,
+                ny,
+                nx,
+                file_mtime_ns,
+                pid,
+                roi_bounds,
+                stride,
+                cap_boundaries,
+                effective_mesh_step,
+                voxel_edge_mode,
+                per_phase_cap,
+            )
+            if exceeded:
+                edges_skipped_budget = True
+                edge_traces.clear()
+                total_edge_segments = 0
+            elif edge_coords is not None and n_segs > 0:
+                exs, eys, ezs = edge_coords
+                edge_width = 1.6 if voxel_edge_mode == VOXEL_EDGE_CREASE else 1.2
+                edge_traces.append(
+                    go.Scatter3d(
+                        x=exs,
+                        y=eys,
+                        z=ezs,
+                        mode="lines",
+                        line={
+                            "color": get_voxel_edge_color(pid),
+                            "width": edge_width,
+                        },
+                        name=f"{get_phase_label(pid)} edges",
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                )
+                total_edge_segments += int(n_segs)
+                if edge_segment_budget > 0:
+                    remaining_edge_budget = max(1, remaining_edge_budget - int(n_segs))
+
     stats: dict[str, object] = {
         "roi_bounds": roi_bounds,
         "stride": stride,
         "mesh_step": effective_mesh_step,
         "surface_style": surface_style,
+        "voxel_edge_mode": voxel_edge_mode if is_voxel else VOXEL_EDGE_OFF,
+        "edge_segments": total_edge_segments,
+        "edges_skipped_budget": edges_skipped_budget,
         "auto_decimated": auto_decimated,
         "vertices": total_vertices,
         "triangles": total_triangles,
@@ -1058,6 +1311,8 @@ def build_advanced_3d_figure(
 
     if not traces:
         return None, stats
+
+    traces.extend(edge_traces)
 
     if show_rve_box:
         traces.append(
