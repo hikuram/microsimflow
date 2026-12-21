@@ -75,6 +75,22 @@ VOXEL_EDGE_ALL = "All voxels"
 VOXEL_EDGE_OFF = "Off"
 VOXEL_EDGE_MODES = [VOXEL_EDGE_CREASE, VOXEL_EDGE_ALL, VOXEL_EDGE_OFF]
 
+VOXEL_EDGE_TONE_SOFT = "Soft (Bright)"
+VOXEL_EDGE_TONE_HIGHLIGHT = "Highlight (Light)"
+VOXEL_EDGE_TONE_DARK = "Crisp (Dark)"
+VOXEL_EDGE_TONES = [
+    VOXEL_EDGE_TONE_SOFT,
+    VOXEL_EDGE_TONE_HIGHLIGHT,
+    VOXEL_EDGE_TONE_DARK,
+]
+
+# (rgb_scale, white_lift, crease_width, all_width)
+VOXEL_EDGE_TONE_SPECS: dict[str, tuple[float, float, float, float]] = {
+    VOXEL_EDGE_TONE_SOFT: (0.76, 0.12, 1.2, 0.95),
+    VOXEL_EDGE_TONE_HIGHLIGHT: (1.00, 0.54, 1.25, 1.0),
+    VOXEL_EDGE_TONE_DARK: (0.45, 0.00, 1.6, 1.2),
+}
+
 # Per-direction shading for bright stacked-block appearance:
 # index order matches extract_voxel_box_mesh: 0:+Z, 1:-Z, 2:+Y, 3:-Y, 4:+X, 5:-X
 VOXEL_DIR_SHADE_PARAMS: tuple[tuple[float, float], ...] = (
@@ -109,9 +125,26 @@ def get_voxel_face_palette(phase_id: int) -> tuple[str, ...]:
     return tuple(shade_hex_color(base, fac, lift) for fac, lift in VOXEL_DIR_SHADE_PARAMS)
 
 
-def get_voxel_edge_color(phase_id: int) -> str:
-    """Return a crisp darkened accent color matching the phase hue for voxel edges."""
-    return shade_hex_color(get_phase_color(phase_id), 0.42, 0.0)
+def get_voxel_edge_color(
+    phase_id: int,
+    edge_tone: str = VOXEL_EDGE_TONE_SOFT,
+) -> str:
+    """Return a phase-matched voxel edge color tuned by tone preset."""
+    factor, lift, _, _ = VOXEL_EDGE_TONE_SPECS.get(
+        edge_tone, VOXEL_EDGE_TONE_SPECS[VOXEL_EDGE_TONE_SOFT]
+    )
+    return shade_hex_color(get_phase_color(phase_id), factor, lift)
+
+
+def get_voxel_edge_width(
+    edge_mode: str,
+    edge_tone: str = VOXEL_EDGE_TONE_SOFT,
+) -> float:
+    """Return appropriate screen-space line width for the chosen edge mode and tone."""
+    _, _, crease_w, all_w = VOXEL_EDGE_TONE_SPECS.get(
+        edge_tone, VOXEL_EDGE_TONE_SPECS[VOXEL_EDGE_TONE_SOFT]
+    )
+    return crease_w if edge_mode == VOXEL_EDGE_CREASE else all_w
 
 
 def get_phase_color(phase_id: int) -> str:
@@ -1095,6 +1128,7 @@ def build_advanced_3d_figure(
     selected_phases: Iterable[int],
     surface_style: str = SURFACE_STYLE_SMOOTH,
     voxel_edge_mode: str = VOXEL_EDGE_CREASE,
+    voxel_edge_tone: str = VOXEL_EDGE_TONE_SOFT,
     view_mode: str = "Full RVE",
     max_render_dim: int = 80,
     crop_size: int = 80,
@@ -1275,7 +1309,7 @@ def build_advanced_3d_figure(
                 total_edge_segments = 0
             elif edge_coords is not None and n_segs > 0:
                 exs, eys, ezs = edge_coords
-                edge_width = 1.6 if voxel_edge_mode == VOXEL_EDGE_CREASE else 1.2
+                edge_width = get_voxel_edge_width(voxel_edge_mode, voxel_edge_tone)
                 edge_traces.append(
                     go.Scatter3d(
                         x=exs,
@@ -1283,7 +1317,7 @@ def build_advanced_3d_figure(
                         z=ezs,
                         mode="lines",
                         line={
-                            "color": get_voxel_edge_color(pid),
+                            "color": get_voxel_edge_color(pid, voxel_edge_tone),
                             "width": edge_width,
                         },
                         name=f"{get_phase_label(pid)} edges",
@@ -1301,6 +1335,7 @@ def build_advanced_3d_figure(
         "mesh_step": effective_mesh_step,
         "surface_style": surface_style,
         "voxel_edge_mode": voxel_edge_mode if is_voxel else VOXEL_EDGE_OFF,
+        "voxel_edge_tone": voxel_edge_tone if is_voxel else "",
         "edge_segments": total_edge_segments,
         "edges_skipped_budget": edges_skipped_budget,
         "auto_decimated": auto_decimated,

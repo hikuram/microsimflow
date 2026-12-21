@@ -31,6 +31,8 @@ try:
         VOXEL_EDGE_CREASE,
         VOXEL_EDGE_MODES,
         VOXEL_EDGE_OFF,
+        VOXEL_EDGE_TONES,
+        VOXEL_EDGE_TONE_SOFT,
         build_2d_slice_figure,
         build_3d_html_export,
         build_advanced_3d_figure,
@@ -69,6 +71,8 @@ except ModuleNotFoundError:
         VOXEL_EDGE_CREASE,
         VOXEL_EDGE_MODES,
         VOXEL_EDGE_OFF,
+        VOXEL_EDGE_TONES,
+        VOXEL_EDGE_TONE_SOFT,
         build_2d_slice_figure,
         build_3d_html_export,
         build_advanced_3d_figure,
@@ -1182,8 +1186,23 @@ def render_model_viewer(
                     help="Always enabled in Voxel (Box) style for crisp cube edges.",
                 )
             )
-            pf1, pf2, pf3 = st.columns(3)
-            mesh_quality = pf1.selectbox(
+            pf1, pf2, pf3, pf4 = st.columns([1.2, 1.0, 1.1, 1.1])
+            voxel_edge_tone = pf1.selectbox(
+                "Voxel edge tone",
+                VOXEL_EDGE_TONES,
+                index=0,
+                disabled=(
+                    surface_style != SURFACE_STYLE_VOXEL
+                    or voxel_edge_mode == VOXEL_EDGE_OFF
+                ),
+                key=f"viz_edge_tone_{k_suf}",
+                help=(
+                    "Soft (Bright): clean zoomed-out look. "
+                    "Highlight (Light): bright bevel lines. "
+                    "Crisp (Dark): stronger edges for close-up zoom."
+                ),
+            )
+            mesh_quality = pf2.selectbox(
                 "Mesh step",
                 [1, 2],
                 index=0,
@@ -1191,7 +1210,7 @@ def render_model_viewer(
                 key=f"viz_mstep_{k_suf}",
             )
             auto_budget = bool(
-                pf2.toggle(
+                pf3.toggle(
                     "WebGL triangle guard (220k)",
                     value=True,
                     key=f"viz_guard_{k_suf}",
@@ -1199,7 +1218,7 @@ def render_model_viewer(
                 )
             )
             enable_hover = bool(
-                pf3.toggle(
+                pf4.toggle(
                     "3D hover tooltips (heavier)",
                     value=False,
                     key=f"viz_hover_{k_suf}",
@@ -1257,6 +1276,7 @@ def render_model_viewer(
                         selected_phases=selected_phases,
                         surface_style=surface_style,
                         voxel_edge_mode=voxel_edge_mode,
+                        voxel_edge_tone=voxel_edge_tone,
                         view_mode=view_mode,
                         max_render_dim=max_render_dim,
                         crop_size=crop_size,
