@@ -11,7 +11,7 @@ import subprocess
 import time
 import zipfile
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import numpy as np
 import pandas as pd
@@ -459,6 +459,48 @@ def get_preview_cache_stats() -> dict[str, int | str]:
     }
 
 
+def _preview_cache_group_key(path_like: str | os.PathLike[str]) -> str:
+    """Map any cache artifact path/stem to its parent model-group stem so files are evicted atomically."""
+    name = Path(path_like).name
+    for suffix in (
+        "_slice.png",
+        "_metrics.txt",
+        "_gui.json",
+        "_build.log",
+        "_meta.nf",
+        "_final.raw",
+        ".raw",
+        ".nf",
+        ".vti",
+        ".pv",
+        ".arrow",
+        ".vtm",
+        ".pvd",
+    ):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    name = re.sub(r"_L[0-9]+\.[0-9]+$", "", name)
+    return name
+
+
+def clear_runtime_preview_caches() -> None:
+    """Clear in-memory @st.cache_data preview caches so RAM is freed immediately."""
+    for fn_name in (
+        "load_raw_voxel_grid",
+        "get_encoded_voxel_grid_cached",
+        "_extract_phase_mesh_cached",
+        "_extract_phase_edges_cached",
+        "load_and_generate_3d_figure",
+    ):
+        fn = globals().get(fn_name)
+        if fn is not None and hasattr(fn, "clear"):
+            try:
+                fn.clear()
+            except Exception:
+                pass
+
+
 def clear_preview_cache() -> tuple[int, int]:
     removed_files = 0
     removed_bytes = 0
@@ -479,17 +521,30 @@ def clear_preview_cache() -> tuple[int, int]:
                 path.rmdir()
             except OSError:
                 pass
+    clear_runtime_preview_caches()
     return removed_files, removed_bytes
 
 
 def enforce_preview_cache_limits(
     max_bytes: int = PREVIEW_CACHE_MAX_BYTES,
     max_age_seconds: int = PREVIEW_CACHE_MAX_AGE_SECONDS,
+    protected_stems: Iterable[str | os.PathLike[str]] | None = None,
 ) -> tuple[int, int]:
+    """
+    Evict old preview cache artifacts in coherent model-group units (never splitting
+    .raw from .nf/_gui.json/.vti) while protecting active models.
+    """
     now = time.time()
     removed_files = 0
     removed_bytes = 0
-    remaining: list[tuple[float, int, Path]] = []
+
+    protected_keys = {
+        _preview_cache_group_key(item)
+        for item in (protected_stems or [])
+        if item
+    }
+
+    groups: dict[str, dict[str, object]] = {}
     for path in _preview_cache_files():
         if path.name == QUEUE_STATE_FILENAME:
             continue
@@ -497,32 +552,66 @@ def enforce_preview_cache_limits(
             stat = path.stat()
         except OSError:
             continue
-        age = now - stat.st_mtime
-        if max_age_seconds > 0 and age > max_age_seconds:
+        gkey = _preview_cache_group_key(path)
+        entry = groups.setdefault(
+            gkey,
+            {"mtime": 0.0, "bytes": 0, "files": []},
+        )
+        entry["mtime"] = max(float(entry["mtime"]), stat.st_mtime)
+        entry["bytes"] = int(entry["bytes"]) + stat.st_size
+        entry["files"].append((path, stat.st_size))  # type: ignore[union-attr]
+
+    def _delete_group(entry: dict[str, object]) -> None:
+        nonlocal removed_files, removed_bytes
+        for file_path, fsize in entry["files"]:  # type: ignore[union-attr]
             try:
-                path.unlink()
+                file_path.unlink()
                 removed_files += 1
-                removed_bytes += stat.st_size
+                removed_bytes += int(fsize)
             except OSError:
                 pass
-            continue
-        remaining.append((stat.st_mtime, stat.st_size, path))
 
-    total_size = sum(size for _, size, _ in remaining)
-    for _, size, path in sorted(remaining):
+    remaining: list[tuple[float, str, dict[str, object]]] = []
+    for gkey, entry in groups.items():
+        age = now - float(entry["mtime"])
+        if (
+            gkey not in protected_keys
+            and max_age_seconds > 0
+            and age > max_age_seconds
+        ):
+            _delete_group(entry)
+            continue
+        remaining.append((float(entry["mtime"]), gkey, entry))
+
+    total_size = sum(int(entry["bytes"]) for _, _, entry in remaining)
+    for _, gkey, entry in sorted(remaining, key=lambda item: item[0]):
         if total_size <= max_bytes:
             break
-        try:
-            path.unlink()
-            removed_files += 1
-            removed_bytes += size
-            total_size -= size
-        except OSError:
-            pass
+        if gkey in protected_keys:
+            continue
+        _delete_group(entry)
+        total_size -= int(entry["bytes"])
+
+    # Clean up any empty subdirectories (such as vtm/)
+    cache_dir = ensure_project_dir(CACHE_DIR_NAME)
+    for path in sorted(cache_dir.rglob("*"), reverse=True):
+        if path.is_dir():
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+
+    if removed_files > 0:
+        clear_runtime_preview_caches()
+
     return removed_files, removed_bytes
 
 
-def render_preview_cache_controls() -> None:
+def render_preview_cache_controls(
+    *,
+    on_clear_all: Callable[[], None] | None = None,
+    protected_stems: Iterable[str | os.PathLike[str]] | None = None,
+) -> None:
     stats = get_preview_cache_stats()
     with st.expander("Preview cache", icon=":material/cached:"):
         st.caption(
@@ -530,8 +619,8 @@ def render_preview_cache_controls() -> None:
             f"{format_bytes(int(stats['bytes']))}"
         )
         st.caption(
-            "Auto cleanup keeps preview files under 512 MB and removes files "
-            "older than 7 days. Final simulation outputs are not deleted."
+            "Auto cleanup removes whole model groups to stay under 512 MB and removes "
+            "groups older than 7 days. Final simulation outputs are not deleted."
         )
         col1, col2 = st.columns(2)
         if col1.button(
@@ -540,7 +629,7 @@ def render_preview_cache_controls() -> None:
             icon=":material/cleaning_services:",
             width="content",
         ):
-            count, size = enforce_preview_cache_limits()
+            count, size = enforce_preview_cache_limits(protected_stems=protected_stems)
             st.success(f"Removed {count} file(s), {format_bytes(size)}.")
         if col2.button(
             "Clear all",
@@ -549,7 +638,10 @@ def render_preview_cache_controls() -> None:
             width="content",
         ):
             count, size = clear_preview_cache()
+            if on_clear_all is not None:
+                on_clear_all()
             st.warning(f"Removed {count} file(s), {format_bytes(size)}.")
+            st.rerun()
 
 
 def clean_console_log(raw_bytes: bytes | None) -> str:
@@ -661,6 +753,7 @@ def build_webgl2_viewer_for_raw(
     camera_preset: str = "Isometric (Z up)",
     initial_clip: tuple[int, int, int, int, int, int] | None = None,
     initial_theme: str | None = None,
+    storage_key: str = "",
     title: str = "microsimflow 3D Voxel Viewer",
     subtitle: str = "",
     standalone: bool = False,
@@ -699,6 +792,7 @@ def build_webgl2_viewer_for_raw(
         camera_preset=camera_preset,
         initial_clip=initial_clip,
         initial_theme=resolved_theme,
+        storage_key=storage_key,
         title=title,
         subtitle=subtitle,
         standalone=standalone,

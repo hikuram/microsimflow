@@ -48,6 +48,7 @@ def build_webgl2_voxel_html(
     camera_preset: str = "Isometric (Z up)",
     initial_clip: tuple[int, int, int, int, int, int] | None = None,
     initial_theme: str = "auto",
+    storage_key: str = "",
     title: str = "microsimflow 3D Voxel Viewer",
     subtitle: str = "",
     standalone: bool = False,
@@ -139,6 +140,7 @@ def build_webgl2_voxel_html(
         "clipMin": clip_min,
         "clipMax": clip_max,
         "initialTheme": theme_norm,
+        "storageKey": "" if standalone else str(storage_key or ""),
         "standalone": bool(standalone),
     }
 
@@ -1055,6 +1057,7 @@ def build_webgl2_voxel_html(
       state.phi = 0.56;
     }}
     if (triggerRender !== false) {{
+      if (typeof saveViewState === "function") saveViewState();
       requestRender();
     }}
   }}
@@ -1336,6 +1339,7 @@ def build_webgl2_voxel_html(
     if (wasClick && drawer.classList.contains("open")) {{
       setDrawerOpen(false);
     }}
+    saveViewState();
     requestAnimationFrame(() => renderNow(false));
   }}
   canvas.addEventListener("pointerup", endDrag);
@@ -1344,6 +1348,7 @@ def build_webgl2_voxel_html(
     e.preventDefault();
     const factor = Math.exp(e.deltaY * 0.0012);
     state.dist = Math.max(diag * 0.15, Math.min(diag * 4.5, state.dist * factor));
+    saveViewState();
     requestRender();
   }}, {{ passive: false }});
   canvas.addEventListener("dblclick", () => setCameraPreset("iso"));
@@ -1397,6 +1402,7 @@ def build_webgl2_voxel_html(
     state.darkBg = !state.darkBg;
     document.body.classList.toggle("dark", state.darkBg);
     syncToolbarActive();
+    saveViewState();
     requestRender();
   }}
   function savePng() {{
@@ -1486,8 +1492,49 @@ def build_webgl2_voxel_html(
   syncClipUI();
   syncToolbarActive();
 
-  // Initialize camera preset safely after all declarations
+  // Persist & restore camera orbit/pan/zoom across iframe remounts (e.g., 2D slice sync)
+  const STORAGE_ID = CFG.storageKey ? ("microsimflow_w2_" + CFG.storageKey) : "";
+  function saveViewState() {{
+    if (!STORAGE_ID) return;
+    try {{
+      window.sessionStorage.setItem(STORAGE_ID, JSON.stringify({{
+        theta: state.theta,
+        phi: state.phi,
+        dist: state.dist,
+        target: state.target,
+        darkBg: state.darkBg,
+        cameraPreset: CFG.cameraPreset,
+      }}));
+    }} catch (_e) {{}}
+  }}
+  function tryRestoreViewState() {{
+    if (!STORAGE_ID) return false;
+    try {{
+      const raw = window.sessionStorage.getItem(STORAGE_ID);
+      if (!raw) return false;
+      const saved = JSON.parse(raw);
+      if (!saved || saved.cameraPreset !== CFG.cameraPreset) return false;
+      if (typeof saved.theta === "number" && Number.isFinite(saved.theta)) state.theta = saved.theta;
+      if (typeof saved.phi === "number" && Number.isFinite(saved.phi)) state.phi = saved.phi;
+      if (typeof saved.dist === "number" && Number.isFinite(saved.dist)) state.dist = saved.dist;
+      if (Array.isArray(saved.target) && saved.target.length === 3) {{
+        state.target = saved.target.map(Number);
+      }}
+      if (typeof saved.darkBg === "boolean") {{
+        state.darkBg = saved.darkBg;
+        document.body.classList.toggle("dark", state.darkBg);
+      }}
+      return true;
+    }} catch (_e) {{
+      return false;
+    }}
+  }}
+
+  // Initialize camera preset safely after all declarations (restoring saved camera if same preset)
   setCameraPreset(CFG.cameraPreset, false);
+  if (tryRestoreViewState()) {{
+    syncToolbarActive();
+  }}
 
   if (typeof ResizeObserver === "function") {{
     const ro = new ResizeObserver(() => requestRender());
