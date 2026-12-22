@@ -187,3 +187,31 @@ python3 render_results_dashboard.py \
 * `--descending`: Use descending order for the initial sort.
 * `--max-rows`: Maximum number of rows to include in the HTML table.
 * `--title`, `--subtitle`: Optional labels for the dashboard header.
+
+### Result identity and recalculation
+
+Each run records its concrete `Seed` in the CSV, including runs without an explicit seed.
+Stretch suffixes keep at least two decimal places, e.g. `_L1.00` and `_L1.004`.
+Existing logs are extended by column name. Previously overwritten files cannot be recovered.
+
+Permeability runs retain both the chfem mask (`.raw`, 1 = void) and the original
+uint8 volume (`.phases.raw`, same dimensions). Keep both alongside the NF file.
+Recalculation uses the full volume for structure metrics and the recorded
+`Void_Phases` for solver input, unless overridden. A legacy binary-only model
+keeps its existing metrics and void mask. Remapping requires the original phases.
+Solver errors stop the command with a nonzero exit code. A failed recalculation
+leaves the previous CSV values for that row intact.
+
+### Builder recovery
+
+- Random seeds are assigned when adding sweeps. Stretches within a replicate
+  share the same seed, including when the first step runs separately.
+- Restart restores the queue and sidebar settings. Verify the settings before
+  running an older queue saved without a settings snapshot.
+- Changing a recipe or run settings returns affected steps to Pending.
+  Evicted steps retain their CSV history and are skipped by Run all pending steps.
+  Use Run selected step to rebuild one. Clear all resets cached steps to Pending.
+- The saved model browser matches CSV basenames by resolved path. Moved models
+  need corresponding CSV path updates to display solver results.
+- Download the selected PNG below the 2D slice. Bundles retain the original Z thumbnail.
+  WebGL2 warns when phase IDs exceed 15. Use Plotly or 2D for those IDs.

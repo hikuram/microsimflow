@@ -58,7 +58,11 @@ def build_webgl2_voxel_html(
     Build a 100% self-contained, zero-dependency WebGL2 3D-texture DDA voxel viewer.
     Works identically inside st.iframe and as an offline standalone HTML export.
     """
-    present_list = sorted({int(p) for p in present_phases if 0 <= int(p) < MAX_WEBGL_PHASES})
+    all_ids = {int(p) for p in present_phases}
+    present_list = sorted(pid for pid in all_ids if 0 <= pid < MAX_WEBGL_PHASES)
+    hidden = sorted(all_ids.difference(present_list))
+    if standalone and hidden:
+        subtitle += f" | Warning: WebGL2 cannot display phase IDs {hidden}."
     selected_set = {int(p) for p in selected_phases}
 
     colors_rgb: list[list[float]] = [[0.5, 0.5, 0.5] for _ in range(MAX_WEBGL_PHASES)]
@@ -560,7 +564,7 @@ def build_webgl2_voxel_html(
         const el = pDoc.querySelector('[data-testid="stAppViewContainer"]') || pDoc.body;
         if (el) {{
           const bg = window.parent.getComputedStyle(el).backgroundColor;
-          const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+          const m = bg && bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
           if (m && (m[4] === undefined || parseFloat(m[4]) > 0.1)) {{
             const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
             return lum < 128;

@@ -422,8 +422,6 @@ def compute_advanced_metrics(final_grid, voxel_size, filler_start_id=4, pbc_pad=
         metrics['mean_sphericity'] = float(np.mean(sphericities)) if len(sphericities) > 0 else 0.0
     except Exception as e:
         print(f"    ! Warning: regionprops_3D failed: {e}")
-        metrics['specific_surface_area'] = 0.0
-        metrics['mean_sphericity'] = 0.0
 
     # --- 2. Local Thickness (with PBC padding) ---
     print(f"    - Computing Local Thickness (Applying PBC wrap padding: {pbc_pad} voxels)...")
@@ -439,7 +437,6 @@ def compute_advanced_metrics(final_grid, voxel_size, filler_start_id=4, pbc_pad=
         metrics['local_thickness_mean'] = float(np.mean(thk_vals)) * voxel_size if len(thk_vals) > 0 else 0.0
     except Exception as e:
         print(f"    ! Warning: Local thickness failed: {e}")
-        metrics['local_thickness_mean'] = 0.0
 
     # --- 3. Autocorrelation Length (with PBC padding) ---
     print(f"    - Computing Autocorrelation Length...")
@@ -461,7 +458,6 @@ def compute_advanced_metrics(final_grid, voxel_size, filler_start_id=4, pbc_pad=
         metrics['autocorrelation_length'] = float(corr_len)
     except Exception as e:
         print(f"    ! Warning: Autocorrelation length failed: {e}")
-        metrics['autocorrelation_length'] = 0.0
 
     print(f"  -> [PoreSpy] Extraction complete.")
     return metrics

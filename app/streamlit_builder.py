@@ -22,6 +22,9 @@ try:
         QUEUE_STATE_FILENAME,
         STATUS_COMPLETED,
         STATUS_ERROR,
+        STATUS_EVICTED,
+        result_index,
+        slice_png,
         STATUS_INTERRUPTED,
         STATUS_PENDING,
         STATUS_RUNNING,
@@ -67,6 +70,9 @@ except ModuleNotFoundError:
         QUEUE_STATE_FILENAME,
         STATUS_COMPLETED,
         STATUS_ERROR,
+        STATUS_EVICTED,
+        result_index,
+        slice_png,
         STATUS_INTERRUPTED,
         STATUS_PENDING,
         STATUS_RUNNING,
@@ -104,6 +110,12 @@ except ModuleNotFoundError:
         scan_cached_raw_models,
         summarize_grid_quick,
     )
+
+# Direct "streamlit run app/..." launches may only add app/ to sys.path.
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from pipeline.model_io import stretch_token
+from app.webgl2_voxel import MAX_WEBGL_PHASES
 
 QUEUE_COLUMNS = ["Recipe", "Stretch", "Seed", "Status"]
 DEFAULT_FILLER_PARAMS = {
@@ -175,11 +187,12 @@ def init_state() -> None:
     st.session_state.setdefault("execution_logs", {})
     st.session_state.setdefault("last_queue_message", None)
     st.session_state.setdefault("filler_params_dict", DEFAULT_FILLER_PARAMS.copy())
-    st.session_state.setdefault("builder_physics_mode", "electrical")
-    st.session_state.setdefault("builder_solver", "chfem")
+    saved = st.session_state.get("_run_settings", {})
+    st.session_state.setdefault("builder_physics_mode", saved.get("physics_mode", "electrical"))
+    st.session_state.setdefault("builder_solver", saved.get("solver", "chfem"))
     st.session_state.setdefault(
         "builder_default_filler_prop",
-        DEFAULT_FILLER_PROP_BY_MODE[st.session_state.builder_physics_mode],
+        saved.get("default_prop", DEFAULT_FILLER_PROP_BY_MODE[st.session_state.builder_physics_mode or "electrical"]),
     )
     st.session_state.setdefault("filler_stage_ids", [0])
     st.session_state.setdefault("next_filler_stage_id", 1)
@@ -191,6 +204,8 @@ def on_builder_physics_mode_change() -> None:
     mode = st.session_state.builder_physics_mode or "electrical"
     default_prop = DEFAULT_FILLER_PROP_BY_MODE.get(mode, "1e4")
     st.session_state.builder_default_filler_prop = default_prop
+    for key in ("prop_a", "prop_b", "prop_pri", "prop_sec"):
+        st.session_state.pop("run_" + key, None)
 
 
 def add_filler_stage() -> None:
@@ -361,7 +376,7 @@ def generate_and_add_sweep() -> None:
 
     new_rows = []
     for seed_offset in range(seed_count):
-        current_seed = seed_start + seed_offset if seed_start >= 0 else -1
+        current_seed = seed_start + seed_offset if seed_start >= 0 else materialize_random_seed()
         for stretch in stretches:
             for vf_tuple in itertools.product(*vf_arrays):
                 recipes = [
@@ -384,10 +399,9 @@ def generate_and_add_sweep() -> None:
         st.session_state.last_queue_message = "No sweep rows were generated."
         return
 
-    st.session_state.recipe_queue = pd.concat(
-        [st.session_state.recipe_queue, pd.DataFrame(new_rows)],
-        ignore_index=True,
-    )
+    added = pd.DataFrame(new_rows)
+    queue = st.session_state.recipe_queue
+    st.session_state.recipe_queue = added if queue.empty else pd.concat([queue, added], ignore_index=True)
     save_persisted_queue(st.session_state.recipe_queue)
     st.session_state.last_queue_message = f"Added {len(new_rows)} step(s) to the queue."
 
@@ -431,6 +445,9 @@ def render_queue_metrics(queue_df: pd.DataFrame) -> None:
         if interrupted:
             st.metric("Interrupted", f"{interrupted:,}", border=True)
         st.metric("Running", f"{running:,}", border=True)
+        evicted = int((queue_df["Status"] == STATUS_EVICTED).sum())
+        if evicted:
+            st.metric("Evicted", str(evicted), help="Result retained in CSV. Run selected step to rebuild.")
         st.metric("Completed", f"{completed:,}", border=True)
         st.metric("Errors", f"{errors:,}", border=True)
 
@@ -450,7 +467,7 @@ def clear_persisted_queue() -> None:
 
 
 def format_step_label(idx: int, recipe: str, stretch: float, seed: int) -> str:
-    return f"[{int(idx)}] {recipe} (L={float(stretch):.2f}, Seed={int(seed)})"
+    return f"[{int(idx)}] {recipe} (L={stretch_token(stretch)}, Seed={int(seed)})"
 
 
 def materialize_random_seed() -> int:
@@ -481,12 +498,13 @@ def save_persisted_queue(queue_df: pd.DataFrame) -> None:
                 )
         tmp_path = state_path.with_suffix(".tmp")
         tmp_path.write_text(
-            json.dumps(records, indent=2, ensure_ascii=False),
+            json.dumps({"settings": st.session_state.get("_run_settings", {}), "rows": records},
+                       indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
         tmp_path.replace(state_path)
-    except OSError:
-        pass
+    except OSError as exc:
+        st.warning(f"Could not persist the queue: {exc}")
 
 
 def load_persisted_queue() -> tuple[pd.DataFrame, int]:
@@ -496,6 +514,9 @@ def load_persisted_queue() -> tuple[pd.DataFrame, int]:
         return pd.DataFrame(columns=QUEUE_COLUMNS), 0
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            st.session_state._run_settings = raw.get("settings", {})
+            raw = raw.get("rows", [])
         if not isinstance(raw, list) or not raw:
             return pd.DataFrame(columns=QUEUE_COLUMNS), 0
         cleaned: list[dict[str, object]] = []
@@ -518,7 +539,12 @@ def load_persisted_queue() -> tuple[pd.DataFrame, int]:
             )
         if not cleaned:
             return pd.DataFrame(columns=QUEUE_COLUMNS), 0
-        return pd.DataFrame(cleaned, columns=QUEUE_COLUMNS), len(cleaned)
+        queue = pd.DataFrame(cleaned, columns=QUEUE_COLUMNS)
+        if not st.session_state.get("_run_settings"):
+            queue.loc[queue.Status == STATUS_COMPLETED, "Status"] = STATUS_PENDING
+            st.warning("Legacy queue has no saved settings. Verify the sidebar before running.")
+        assign_queue_seeds(queue)
+        return queue, len(cleaned)
     except Exception:
         return pd.DataFrame(columns=QUEUE_COLUMNS), 0
 
@@ -537,7 +563,7 @@ def write_step_sidecar_metadata(
     """Write lightweight _gui.json metadata next to generated .raw files for recovery browsing."""
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for s in stretches:
-        step_stem = f"{out_base}_L{float(s):.2f}"
+        step_stem = f"{out_base}_L{stretch_token(s)}"
         raw_path = resolve_project_path(f"{step_stem}.raw")
         if not raw_path.exists():
             continue
@@ -603,33 +629,35 @@ def build_step_cache_base(
     fine_volume_tol: float = 0.01,
     fine_max_tilt_deg: float = 0.10,
     fine_ledger_cap: float = 0.01,
+    result_options: dict | None = None,
 ) -> str:
-    """Build a stretch-independent cache basename capturing all geometry-affecting settings."""
+    """Separate runs with different physics, solver or export settings."""
     norm_voids = (
         sorted({part.strip() for part in str(void_phases_opt).split(",") if part.strip()})
         if str(physics_mode) == "permeability"
         else []
     )
     sig_payload = {
+        "result_options": result_options,
         "recipe": str(recipe).strip(),
         "seed": int(seed),
         "grid_size": int(grid_size),
-        "voxel_size": f"{float(voxel_size):.6e}",
+        "voxel_size": float(voxel_size),
         "bg_type": str(bg_type),
         "base_rotation": int(base_rotation),
-        "phase_a_ratio": round(float(phase_a_ratio), 6),
-        "feature_size": round(float(feature_size), 6),
-        "diffusion_factor": round(float(diffusion_factor), 6),
+        "phase_a_ratio": float(phase_a_ratio),
+        "feature_size": float(feature_size),
+        "diffusion_factor": float(diffusion_factor),
         "physics_mode": str(physics_mode),
         "void_phases": norm_voids,
         "stretch_axis": str(stretch_axis),
-        "poisson_ratio": round(float(poisson_ratio), 6),
+        "poisson_ratio": float(poisson_ratio),
         "deformation_mode": str(deformation_mode),
         "tunnel_radius": int(tunnel_radius),
         "contact_radius": int(contact_radius),
-        "fine_volume_tol": round(float(fine_volume_tol), 6),
-        "fine_max_tilt_deg": round(float(fine_max_tilt_deg), 6),
-        "fine_ledger_cap": round(float(fine_ledger_cap), 6),
+        "fine_volume_tol": float(fine_volume_tol),
+        "fine_max_tilt_deg": float(fine_max_tilt_deg),
+        "fine_ledger_cap": float(fine_ledger_cap),
     }
     hash_str = hashlib.md5(
         json.dumps(sig_payload, sort_keys=True).encode("utf-8")
@@ -652,7 +680,7 @@ def group_queue_rows(
     random_active: dict[str, dict[str, object]] = {}
 
     for idx, row in queue_df.iterrows():
-        if only_pending and row.get("Status") == STATUS_COMPLETED:
+        if only_pending and row.get("Status") in (STATUS_COMPLETED, STATUS_EVICTED):
             continue
         raw_recipe = row.get("Recipe")
         if raw_recipe is None or pd.isna(raw_recipe):
@@ -694,6 +722,26 @@ def group_queue_rows(
     return grouped
 
 
+def assign_queue_seeds(queue: pd.DataFrame) -> None:
+    """Resolve legacy and edited random groups before selected or batch execution."""
+    for group in group_queue_rows(queue):
+        if group["seed"] < 0:
+            queue.loc[group["indices"], "Seed"] = materialize_random_seed()
+
+
+def edited_rows(previous: pd.DataFrame, current: pd.DataFrame) -> pd.DataFrame:
+    queue = current.reindex(columns=QUEUE_COLUMNS).copy()
+    for idx, row in queue.iterrows():
+        if idx not in previous.index or any(
+            pd.isna(row[k]) or row[k] != previous.at[idx, k] for k in ("Recipe", "Stretch", "Seed")
+        ):
+            queue.at[idx, "Status"] = STATUS_PENDING
+    queue = queue.dropna(subset=["Recipe"]).reset_index(drop=True)
+    queue["Stretch"] = queue["Stretch"].fillna(1.0)
+    assign_queue_seeds(queue)
+    return queue
+
+
 def import_queue_rows_from_df(df: pd.DataFrame) -> pd.DataFrame:
     """Extract Recipe, Stretch, Seed rows from a microsimflow results CSV."""
     if df.empty or "Recipe" not in df.columns:
@@ -717,6 +765,9 @@ def import_queue_rows_from_df(df: pd.DataFrame) -> pd.DataFrame:
                 except (TypeError, ValueError):
                     pass
 
+        if not np.isfinite(stretch_val) or stretch_val <= 0:
+            st.error(f"Import canceled. Invalid stretch ratio: {stretch_val}")
+            return pd.DataFrame(columns=QUEUE_COLUMNS)
         seed_val = -1
         if "Seed" in df.columns and pd.notna(row.get("Seed")):
             seed_val = _safe_int(row.get("Seed"), -1)
@@ -736,7 +787,9 @@ def import_queue_rows_from_df(df: pd.DataFrame) -> pd.DataFrame:
 
     if not rows:
         return pd.DataFrame(columns=QUEUE_COLUMNS)
-    return pd.DataFrame(rows, columns=QUEUE_COLUMNS)
+    queue = pd.DataFrame(rows, columns=QUEUE_COLUMNS)
+    assign_queue_seeds(queue)
+    return queue
 
 
 def generate_batch_script(
@@ -772,6 +825,8 @@ def generate_batch_script(
     advanced_metrics: bool,
 ) -> str:
     """Generate a standalone, grouped Python batch execution script from the current queue."""
+    queue_df = queue_df.copy()
+    assign_queue_seeds(queue_df)
     groups = group_queue_rows(queue_df, only_pending=False)
     tasks = [
         {
@@ -897,17 +952,7 @@ def lookup_csv_row_for_basename(
     if df.empty or "Basename" not in df.columns:
         return None
 
-    target_norm = Path(step_stem).as_posix()
-    target_name = Path(step_stem).name
-    basenames = df["Basename"].astype(str).map(lambda x: Path(x).as_posix())
-    matched = df[
-        (basenames == target_norm)
-        | (basenames.str.endswith("/" + target_name))
-        | (basenames == target_name)
-    ]
-    if matched.empty:
-        return None
-    return matched.iloc[-1].to_dict()
+    return result_index(df).get(resolve_project_path(step_stem).resolve())
 
 
 def run_cli_for_step(
@@ -1050,6 +1095,9 @@ def render_model_viewer(
             )
             return
 
+        phases_path = raw_path.with_suffix(".phases.raw")
+        if phases_path.is_file():
+            raw_path = phases_path
         try:
             mtime_ns = get_file_mtime_ns(raw_path)
             final_grid = load_raw_voxel_grid(str(raw_path), nz, ny, nx, mtime_ns)
@@ -1057,6 +1105,13 @@ def render_model_viewer(
             st.error(f"Voxel grid dimensions mismatch. {exc}")
             return
 
+        nf_path = raw_path.with_suffix(".nf")
+        if not phases_path.exists() and nf_path.is_file() and final_grid.max() <= 1:
+            if re.search(r"%type_of_analysis\s+2\b", nf_path.read_text(errors="replace")):
+                st.warning("Legacy permeability mask only (0 solid, 1 void). Original phase data unavailable.")
+                bundle, _ = build_model_bundle_zip_bytes(step_stem, base_stem)
+                st.download_button("Download legacy model", bundle, file_name=f"{raw_path.stem}.zip")
+                return
         quick = summarize_grid_quick(final_grid)
         present_phases: list[int] = quick["present_phases"]  # type: ignore[assignment]
         csv_row = lookup_csv_row_for_basename(csv_file_path, step_stem)
@@ -1133,6 +1188,9 @@ def render_model_viewer(
             )
 
         is_webgl2_style = surface_style == SURFACE_STYLE_WEBGL2
+        unsupported = [pid for pid in present_phases if pid >= MAX_WEBGL_PHASES]
+        if is_webgl2_style and unsupported:
+            st.warning(f"WebGL2 displays IDs 0–15. Hidden IDs: {unsupported}. Use Plotly or 2D to inspect them.")
         is_voxel_any = surface_style in (SURFACE_STYLE_VOXEL, SURFACE_STYLE_WEBGL2)
 
         ctrl_row2_c1, ctrl_row2_c2, ctrl_row2_c3, ctrl_row2_c4 = st.columns(
@@ -1354,6 +1412,11 @@ def render_model_viewer(
             )
             with st.container(border=True):
                 st.plotly_chart(fig_2d)
+            st.download_button(
+                "Current 2D slice (.png)", data=slice_png(final_grid, s_axis, s_idx),
+                file_name=f"{Path(step_stem).name}_{s_axis}{s_idx}.png",
+                mime="image/png", on_click="ignore", icon=":material/download:",
+            )
             return s_axis, s_idx
 
         slice_axis = "Z"
@@ -1493,7 +1556,7 @@ def render_model_viewer(
         @st.fragment
         def _model_export_fragment() -> None:
             show_exports = st.toggle(
-                "Prepare export downloads (3D HTML / Grid / 2D PNG / Model Bundle ZIP)",
+                "Prepare export downloads (3D HTML / Grid / Model Bundle ZIP)",
                 value=False,
                 key=f"viz_export_open_{k_suf}",
                 help="Builds downloadable files on demand to keep 3D/2D exploration fast.",
@@ -1511,9 +1574,8 @@ def render_model_viewer(
                         grid_out_path = cand
                         grid_ext = fallback_ext
                         break
-            slice_png_path = resolve_project_path(f"{step_stem}_slice.png")
 
-            exp_col1, exp_col2, exp_col3, exp_col4 = st.columns(4)
+            exp_col1, exp_col2, exp_col3 = st.columns(3)
             with exp_col1:
                 if is_webgl2_style and selected_phases:
                     w2_html, _ = build_webgl2_viewer_for_raw(
@@ -1579,16 +1641,6 @@ def render_model_viewer(
                     width="stretch",
                 )
             with exp_col3:
-                st.download_button(
-                    "2D Slice (.png)",
-                    data=slice_png_path.read_bytes() if slice_png_path.exists() else b"",
-                    file_name=slice_png_path.name,
-                    mime="image/png",
-                    icon=":material/image:",
-                    disabled=not slice_png_path.exists(),
-                    width="stretch",
-                )
-            with exp_col4:
                 bundle_bytes, bundle_files = build_model_bundle_zip_bytes(
                     step_stem, base_stem
                 )
@@ -1606,6 +1658,7 @@ def render_model_viewer(
 
 def render_builder() -> None:
     init_state()
+    saved = st.session_state.get("_run_settings", {})
 
     with st.sidebar:
         st.markdown("### :material/settings: Global settings")
@@ -1613,14 +1666,16 @@ def render_builder() -> None:
             grid_col, voxel_col = st.columns(2)
             grid_size = grid_col.number_input(
                 "Grid size",
-                value=100,
+                value=saved.get("grid_size", 100),
                 step=10,
                 min_value=10,
+                key="run_grid_size",
             )
             voxel_size = voxel_col.number_input(
                 "Voxel size (m)",
-                value=1e-8,
+                value=saved.get("voxel_size", 1e-8),
                 format="%.1e",
+                key="run_voxel_size",
             )
             bg_type = st.segmented_control(
                 "Background type",
@@ -1633,35 +1688,39 @@ def render_builder() -> None:
                     "sea_island",
                     "island_sea",
                 ],
-                default="gyroid",
+                default=saved.get("bg_type", "gyroid"),
+                key="run_bg_type",
             )
 
             base_rot_label = st.selectbox(
                 "Base rotation",
                 options=["0 (None)", "1 (YZX)", "2 (ZXY)"],
-                index=0,
+                index=saved.get("base_rotation", 0),
                 help="Rotates the base background structure before filler placement.",
+                key="run_base_rot_label",
             )
             base_rotation = int(base_rot_label.split()[0])
 
-            phase_a_ratio = st.slider("Background ratio A", 0.1, 0.9, 0.5)
+            phase_a_ratio = st.slider("Background ratio A", 0.1, 0.9, saved.get("phase_a_ratio", 0.5), key="run_phase_a_ratio")
 
             feat_col, diff_col = st.columns(2)
             feature_size = feat_col.number_input(
                 "Feature size (px)",
-                value=10.0,
+                value=saved.get("feature_size", 10.0),
                 min_value=1.0,
                 step=10.0,
                 help="Wavelength for TPMS, Radius for Islands",
+                key="run_feature_size",
             )
             diffusion_factor = diff_col.number_input(
                 "Diffusion factor",
-                value=0.0,
+                value=saved.get("diffusion_factor", 0.0),
                 min_value=0.0,
                 max_value=2.0,
                 step=0.1,
                 format="%.2f",
                 help="0.0 = Sharp interface. >0 = Mutual diffusion",
+                key="run_diffusion_factor",
             )
 
         st.space("small")
@@ -1678,6 +1737,10 @@ def render_builder() -> None:
                 ["skip", "chfem", "puma", "both"],
                 key="builder_solver",
             )
+            if not (physics_mode and solver and bg_type):
+                st.info("Select a background, physics mode and solver.")
+                st.stop()
+            props = saved if saved.get("physics_mode") == physics_mode else {}
             st.markdown("**Material properties**")
             if physics_mode == "mechanics":
                 p_a, p_b, p_pri, p_sec = (
@@ -1692,14 +1755,14 @@ def render_builder() -> None:
                 p_a, p_b, p_pri, p_sec = "0.3", "0.3", "30.0", "3.0"
             mat_col1, mat_col2 = st.columns(2)
             with mat_col1:
-                prop_a = st.text_input("Prop A", p_a)
-                prop_pri = st.text_input("Prop primary interface", p_pri)
+                prop_a = st.text_input("Prop A", props.get("prop_a", p_a), key="run_prop_a")
+                prop_pri = st.text_input("Prop primary interface", props.get("prop_pri", p_pri), key="run_prop_pri")
             with mat_col2:
-                prop_b = st.text_input("Prop B", p_b)
-                prop_sec = st.text_input("Prop secondary interface", p_sec)
+                prop_b = st.text_input("Prop B", props.get("prop_b", p_b), key="run_prop_b")
+                prop_sec = st.text_input("Prop secondary interface", props.get("prop_sec", p_sec), key="run_prop_sec")
             void_phases_opt = ""
             if physics_mode == "permeability":
-                void_phases_opt = st.text_input("Void phases", value="0")
+                void_phases_opt = st.text_input("Void phases", value=saved.get("void_phases_opt") or "0", key="run_void_phases_opt")
             st.text_input(
                 "Default filler prop",
                 key="builder_default_filler_prop",
@@ -1710,67 +1773,97 @@ def render_builder() -> None:
             )
 
         with st.expander("Advanced export and metrics", icon=":material/save:"):
-            writer_opt = st.selectbox("Export format", ["vti", "zstd", "arrow"], index=0)
-            vti_fields_opt = st.selectbox(
-                "Embed fields to VTI", ["norm", "components", "both", "off"], index=0
+            writers = ["vti", "zstd", "arrow"]
+            fields = ["norm", "components", "both", "off"]
+            writer_opt = st.selectbox(
+                "Export format", writers, index=writers.index(saved.get("writer_opt", "vti")),
+                key="run_writer_opt",
             )
-            skip_structure_metrics = st.toggle("Skip structure metrics", value=False)
-            advanced_metrics = st.toggle("Calculate advanced metrics", value=False)
+            vti_fields_opt = st.selectbox(
+                "Embed fields to VTI", fields, index=fields.index(saved.get("vti_fields_opt", "norm")),
+                key="run_vti_fields_opt",
+            )
+            skip_structure_metrics = st.toggle(
+                "Skip structure metrics", value=saved.get("skip_structure_metrics", False),
+                key="run_skip_structure_metrics",
+            )
+            advanced_metrics = st.toggle(
+                "Calculate advanced metrics", value=saved.get("advanced_metrics", False),
+                key="run_advanced_metrics",
+            )
 
         with st.expander("Deformation and microstructure", icon=":material/transform:"):
-            poisson_ratio = st.number_input("Poisson ratio", value=0.4, step=0.1)
+            poisson_ratio = st.number_input("Poisson ratio", value=saved.get("poisson_ratio", 0.4), step=0.1, key="run_poisson_ratio")
             stretch_axis = st.segmented_control(
                 "Stretch axis",
                 options=["X", "Y", "Z"],
-                default="X",
+                default=saved.get("stretch_axis", "X"),
+                key="run_stretch_axis",
             )
             deformation_mode = st.radio(
                 "Deformation mode",
                 ["fine", "coarse"],
-                index=0,
+                index=['fine', 'coarse'].index(saved.get("deformation_mode", "fine")),
                 horizontal=True,
+                key="run_deformation_mode",
             )
             radius_col, contact_col = st.columns(2)
             tunnel_radius = radius_col.number_input(
                 "Tunnel radius",
-                value=3,
+                value=saved.get("tunnel_radius", 3),
                 step=1,
                 min_value=1,
+                key="run_tunnel_radius",
             )
             contact_radius = contact_col.number_input(
                 "Contact radius",
-                value=1,
+                value=saved.get("contact_radius", 1),
                 step=1,
                 min_value=1,
+                key="run_contact_radius",
             )
             fine_volume_tol = st.number_input(
                 "Fine volume tolerance",
-                value=0.01,
+                value=saved.get("fine_volume_tol", 0.01),
                 format="%.3f",
+                key="run_fine_volume_tol",
             )
             fine_max_tilt_deg = st.number_input(
                 "Fine max tilt (deg)",
-                value=0.10,
+                value=saved.get("fine_max_tilt_deg", 0.10),
                 format="%.2f",
+                key="run_fine_max_tilt_deg",
             )
             fine_ledger_cap = st.number_input(
                 "Fine ledger cap",
-                value=0.01,
+                value=saved.get("fine_ledger_cap", 0.01),
                 format="%.3f",
+                key="run_fine_ledger_cap",
             )
 
         st.space("small")
         csv_file_path = st.text_input(
             "CSV log path",
-            value="comparison_results.csv",
+            value=saved.get("csv_file_path", "comparison_results.csv"),
             icon=":material/description:",
+            key="run_csv_file_path",
         )
         base_name = st.text_input(
             "Export basename",
-            value="model",
+            value=saved.get("base_name", "model"),
             icon=":material/drive_file_rename_outline:",
+            key="run_base_name",
         )
 
+        if not stretch_axis:
+            st.info("Select a stretch axis.")
+            st.stop()
+        result_options = {
+            "solver": solver, "prop_a": prop_a, "prop_b": prop_b,
+            "prop_pri": prop_pri, "prop_sec": prop_sec, "writer_opt": writer_opt,
+            "vti_fields_opt": vti_fields_opt, "skip_structure_metrics": skip_structure_metrics,
+            "advanced_metrics": advanced_metrics,
+        }
         cache_kwargs = {
             "voxel_size": float(voxel_size),
             "bg_type": bg_type,
@@ -1787,6 +1880,22 @@ def render_builder() -> None:
             "fine_max_tilt_deg": float(fine_max_tilt_deg),
             "fine_ledger_cap": float(fine_ledger_cap),
         }
+
+        settings = {
+            **cache_kwargs, **result_options, "grid_size": grid_size, "base_rotation": base_rotation,
+            "base_name": base_name, "stretch_axis": stretch_axis, "csv_file_path": csv_file_path,
+            "default_prop": st.session_state.builder_default_filler_prop,
+        }
+        cache_kwargs["result_options"] = result_options
+        if settings != saved:
+            st.session_state._run_settings = settings
+            q = st.session_state.recipe_queue
+            if not q.empty:
+                if any(saved.get(k) != v for k, v in settings.items() if k != "default_prop"):
+                    q.loc[q.Status.isin([STATUS_COMPLETED, STATUS_EVICTED]), "Status"] = STATUS_PENDING
+                    st.session_state.active_preview = None
+                    st.session_state.execution_logs = {}
+                save_persisted_queue(q)
 
         def _collect_protected_stems() -> list[str]:
             stems: list[str] = []
@@ -1824,7 +1933,7 @@ def render_builder() -> None:
             q_cur = st.session_state.get("recipe_queue")
             if isinstance(q_cur, pd.DataFrame) and not q_cur.empty:
                 q_cur = q_cur.copy()
-                q_cur.loc[q_cur["Status"] == STATUS_COMPLETED, "Status"] = STATUS_PENDING
+                q_cur.loc[q_cur["Status"].isin([STATUS_COMPLETED, STATUS_EVICTED]), "Status"] = STATUS_PENDING
                 st.session_state.recipe_queue = q_cur
                 save_persisted_queue(q_cur)
 
@@ -1834,6 +1943,24 @@ def render_builder() -> None:
             protected_stems=_collect_protected_stems(),
         )
         st.space("small")
+        q = st.session_state.recipe_queue
+        changed = False
+        for idx, row in q[q.Status == STATUS_COMPLETED].iterrows():
+            base = build_step_cache_base(
+                base_name, str(row.Recipe), int(row.Seed), grid_size, base_rotation,
+                stretch_axis, **cache_kwargs,
+            )
+            stem = f"{base}_L{stretch_token(row.Stretch)}"
+            required = [".raw", ".nf", {"vti": ".vti", "zstd": ".pv", "arrow": ".arrow"}[writer_opt]]
+            if physics_mode == "permeability":
+                required.append(".phases.raw")
+            if not all(resolve_project_path(stem + ext).is_file() for ext in required):
+                q.at[idx, "Status"] = STATUS_EVICTED
+                changed = True
+        if changed:
+            save_persisted_queue(q)
+        if (q.Status == STATUS_EVICTED).any():
+            st.caption("Evicted models are excluded from pending runs. Use Run selected step to rebuild.")
         render_output_downloads(csv_file_path)
 
     render_page_header()
@@ -1977,6 +2104,7 @@ def render_builder() -> None:
                     "Min",
                     value=1.0,
                     step=0.1,
+                    min_value=0.000001,
                     key="sweep_s_min",
                     format="%.2f",
                 )
@@ -1984,6 +2112,7 @@ def render_builder() -> None:
                     "Max",
                     value=1.0,
                     step=0.1,
+                    min_value=0.000001,
                     key="sweep_s_max",
                     format="%.2f",
                 )
@@ -2043,7 +2172,7 @@ def render_builder() -> None:
 
         edited_queue = st.data_editor(
             queue_df,
-            key="queue_editor",
+            key=f"queue_editor_{st.session_state.get('queue_revision', 0)}",
             num_rows="dynamic",
             hide_index=True,
             disabled=["Status"],
@@ -2054,7 +2183,8 @@ def render_builder() -> None:
                 ),
                 "Stretch": st.column_config.NumberColumn(
                     "Stretch",
-                    format="%.2f",
+                    format="%g",
+                    min_value=0.000001,
                     width="small",
                 ),
                 "Seed": st.column_config.NumberColumn(
@@ -2067,11 +2197,15 @@ def render_builder() -> None:
             },
             height=300,
         )
-        if isinstance(edited_queue, pd.DataFrame) and not edited_queue.equals(
-            st.session_state.recipe_queue
-        ):
-            st.session_state.recipe_queue = edited_queue.reindex(columns=QUEUE_COLUMNS)
-            save_persisted_queue(st.session_state.recipe_queue)
+        if isinstance(edited_queue, pd.DataFrame) and not edited_queue.equals(queue_df):
+            updated = edited_rows(queue_df, edited_queue)
+            if not updated.astype(object).equals(queue_df.astype(object)):
+                st.session_state.recipe_queue = updated
+                st.session_state.active_preview = None
+                st.session_state.execution_logs = {}
+                save_persisted_queue(updated)
+                st.session_state.queue_revision = st.session_state.get("queue_revision", 0) + 1
+                st.rerun()
 
         st.space("small")
         io_col1, io_col2 = st.columns(2)
@@ -2523,7 +2657,7 @@ def render_builder() -> None:
                         stretch_axis,
                         **cache_kwargs,
                     )
-                    step_stem = f"{out_base}_L{stretch:.2f}"
+                    step_stem = f"{out_base}_L{stretch_token(stretch)}"
                     raw_path = resolve_project_path(f"{step_stem}.raw")
                     nf_path = resolve_project_path(f"{step_stem}.nf")
 
@@ -2604,7 +2738,7 @@ def render_builder() -> None:
                         height=220,
                     )
                     model_labels = [
-                        f"{r['Model']} ({r['Grid']}, {r['Updated']})"
+                        f"{r['Raw Path']} ({r['Grid']}, {r['Updated']})"
                         + (f" — {r['Recipe']}" if r["Recipe"] else "")
                         for _, r in cached_df.iterrows()
                     ]
@@ -2646,7 +2780,7 @@ def render_builder() -> None:
                                     "Recipe": str(rec_row["Recipe"]),
                                     "Stretch": _safe_float(rec_row["Stretch"], 1.0),
                                     "Seed": _safe_int(rec_row["Seed"], -1),
-                                    "Status": STATUS_COMPLETED,
+                                    "Status": STATUS_PENDING,
                                 }
                             ],
                             columns=QUEUE_COLUMNS,
@@ -2655,6 +2789,7 @@ def render_builder() -> None:
                             [st.session_state.recipe_queue, new_row],
                             ignore_index=True,
                         )
+                        assign_queue_seeds(st.session_state.recipe_queue)
                         save_persisted_queue(st.session_state.recipe_queue)
                         st.success("Restored step to the simulation queue.")
 

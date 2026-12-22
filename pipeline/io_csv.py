@@ -1,4 +1,5 @@
 import csv
+import math
 import os
 import re
 
@@ -83,18 +84,12 @@ def structure_metrics_to_csv_fields(metrics):
         "N_Conductive_Clusters": str(metrics.get('n_conductive_clusters', 0)),
     }
     
-    # Optional advanced metrics formatting
-    if 'specific_surface_area' in metrics:
-        fields["Specific_Surface_Area"] = f"{metrics['specific_surface_area']:.4e}"
-        fields["Mean_Sphericity"] = f"{metrics['mean_sphericity']:.4f}"
-        fields["Local_Thickness_Mean"] = f"{metrics['local_thickness_mean']:.4e}"
-        fields["Autocorrelation_Length"] = f"{metrics['autocorrelation_length']:.4e}"
-    else:
-        fields["Specific_Surface_Area"] = ""
-        fields["Mean_Sphericity"] = ""
-        fields["Local_Thickness_Mean"] = ""
-        fields["Autocorrelation_Length"] = ""
-        
+    # A failed or omitted metric must not erase an earlier measurement.
+    for column in STRUCTURE_METRIC_COLUMNS[-4:]:
+        value = metrics.get(column.lower())
+        spec = ".4f" if column == "Mean_Sphericity" else ".4e"
+        fields[column] = format(value, spec) if value is not None and math.isfinite(value) else ""
+
     return fields
 
 

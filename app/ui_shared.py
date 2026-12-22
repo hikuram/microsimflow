@@ -17,9 +17,11 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from PIL import Image, ImageColor
 from skimage.measure import marching_cubes
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+STATUS_EVICTED = "Evicted"
 STATUS_PENDING = "Pending"
 STATUS_RUNNING = "Running"
 STATUS_COMPLETED = "Completed"
@@ -235,6 +237,7 @@ def build_model_bundle_zip_bytes(
     candidate_paths: list[Path] = []
     if parent_dir.exists():
         for suffix in (
+            ".phases.raw",
             ".raw",
             ".nf",
             ".vti",
@@ -274,6 +277,25 @@ def build_model_bundle_zip_bytes(
     return buf.getvalue(), included
 
 
+def result_index(df: pd.DataFrame) -> dict[Path, dict]:
+    """Resolve project-relative and absolute names to the same model."""
+    if "Basename" not in df:
+        return {}
+    return {
+        resolve_project_path(str(row["Basename"])).resolve(): row
+        for row in df.to_dict("records") if pd.notna(row["Basename"])
+    }
+
+
+def slice_png(grid: np.ndarray, axis: str, index: int) -> bytes:
+    """Use the same phase palette and upward Y axis as the Plotly heatmap."""
+    plane = np.take(grid, index, axis="ZYX".index(axis))
+    palette = np.array([ImageColor.getrgb(get_phase_color(i)) for i in range(256)], dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(palette[plane[::-1]]).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def scan_cached_raw_models(
     search_dir: str | os.PathLike[str] = CACHE_DIR_NAME,
     csv_log_path: str | os.PathLike[str] | None = None,
@@ -283,17 +305,13 @@ def scan_cached_raw_models(
     if not root.exists() or not root.is_dir():
         return pd.DataFrame()
 
-    csv_lookup_by_stem: dict[str, dict[str, object]] = {}
-    if csv_log_path is not None:
+    csv_lookup_by_stem = {}
+    if csv_log_path:
         csv_file = resolve_project_path(csv_log_path)
-        if csv_file.exists() and csv_file.is_file():
+        if csv_file.is_file():
             try:
-                csv_df = load_csv_log(str(csv_file), get_file_mtime_ns(csv_file))
-                if not csv_df.empty and "Basename" in csv_df.columns:
-                    for _, crow in csv_df.iterrows():
-                        b_str = str(crow["Basename"])
-                        csv_lookup_by_stem[Path(b_str).name] = crow.to_dict()
-            except Exception:
+                csv_lookup_by_stem = result_index(load_csv_log(str(csv_file), get_file_mtime_ns(csv_file)))
+            except (OSError, ValueError):
                 pass
 
     records: list[dict[str, object]] = []
@@ -302,7 +320,7 @@ def scan_cached_raw_models(
         key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
         reverse=True,
     ):
-        if not raw_path.is_file():
+        if not raw_path.is_file() or raw_path.name.endswith(".phases.raw"):
             continue
         stem_path = raw_path.with_suffix("")
         stem_name = stem_path.name
@@ -320,7 +338,7 @@ def scan_cached_raw_models(
             except Exception:
                 gui_meta = {}
 
-        csv_meta = csv_lookup_by_stem.get(stem_name, {})
+        csv_meta = csv_lookup_by_stem.get(stem_path.resolve(), {})
 
         stat = raw_path.stat()
         nz, ny, nx = (0, 0, 0)
@@ -349,7 +367,10 @@ def scan_cached_raw_models(
             m_stretch = re.search(r"_L([0-9]+\.[0-9]+)$", stem_name)
             if m_stretch:
                 stretch_val = float(m_stretch.group(1))
-        seed_val = gui_meta.get("seed", -1)
+        seed_val = gui_meta.get("seed", csv_meta.get("Seed"))
+        if pd.isna(seed_val):
+            match = re.search(r"_seed(\d+)(?:_|$)", stem_name)
+            seed_val = int(match[1]) if match else -1
         out_base = str(gui_meta.get("out_base") or re.sub(r"_L[0-9]+\.[0-9]+$", "", str(stem_path)))
 
         records.append(
@@ -469,6 +490,7 @@ def _preview_cache_group_key(path_like: str | os.PathLike[str]) -> str:
         "_build.log",
         "_meta.nf",
         "_final.raw",
+        ".phases.raw",
         ".raw",
         ".nf",
         ".vti",

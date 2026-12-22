@@ -9,14 +9,17 @@ import argparse
 import csv
 import os
 import shutil
-import subprocess
+import tempfile
+from pathlib import Path
+
 import numpy as np
+
+from pipeline.model_io import run_chfem, validate_result
 
 from micro_builder import compute_structure_metrics, export_chfem_inputs
 from micro_builder.postprocess import compute_advanced_metrics
 from pipeline.io_csv import (
     ensure_structure_metric_columns,
-    parse_chfem_log,
     parse_nf_properties,
     structure_metrics_to_csv_fields,
 )
@@ -62,7 +65,7 @@ def parse_args():
         "--void_phases",
         type=int,
         nargs="+",
-        default=[0],
+        default=None,
         help="Phase IDs to be treated as void in permeability mode.",
     )
     parser.add_argument(
@@ -122,6 +125,14 @@ def main():
     # Ensure metric columns exist in header
     header, rows = ensure_structure_metric_columns(header, rows)
 
+    has_permeability = args.physics_mode == "permeability" or (
+        "Mode" in header and any(r[header.index("Mode")] == "permeability" for r in rows)
+    )
+    if "Void_Phases" not in header and has_permeability:
+        header.append("Void_Phases")
+        for r in rows:
+            r.append("")
+
     try:
         idx_basename = header.index("Basename")
         idx_grid_size = header.index("Grid_Size")
@@ -158,25 +169,23 @@ def main():
         prop_map = parse_nf_properties(nf_file)
         export_grid = final_grid
         chfem_base = basename
-        cleanup_temp_chfem = False
-
+        binary_only = False
         if mode == "permeability":
-            unique_vals = set(np.unique(final_grid).astype(int).tolist())
-            if unique_vals.issubset({0, 1}) and not args.overwrite_props:
-                export_grid = final_grid
-            else:
-                export_grid = np.zeros_like(final_grid)
-                for vp in args.void_phases:
-                    export_grid[final_grid == vp] = 1
-                chfem_base = f"{basename}_recalc_perm_tmp"
-                cleanup_temp_chfem = True
-            export_prop_map = {0: "0.0", 1: "1.0"}
-            if args.solver in ["chfem", "both"] and (
-                cleanup_temp_chfem or args.overwrite_props or not os.path.exists(nf_file)
-            ):
-                export_chfem_inputs(
-                    export_grid, chfem_base, voxel_size, mode, export_prop_map
-                )
+            phases = Path(f"{basename}.phases.raw")
+            saved_voids = row[header.index("Void_Phases")] if "Void_Phases" in header else ""
+            if phases.exists():
+                final_grid = np.fromfile(phases, dtype=np.uint8).reshape((nz, ny, nx))
+            elif final_grid.max() <= 1:
+                binary_only = True
+            if binary_only:
+                if args.void_phases is not None:
+                    raise ValueError("Cannot remap void phases from a legacy binary RAW")
+                print("  Binary RAW only: keeping existing structure metrics and void mask.")
+            elif args.void_phases is not None or saved_voids or not phases.exists():
+                voids = args.void_phases or ([int(v) for v in saved_voids.split(",")] if saved_voids else [0])
+                export_grid = np.isin(final_grid, voids).astype(np.uint8)
+                if "Void_Phases" in header:
+                    row[header.index("Void_Phases")] = ",".join(map(str, voids))
         else:
             if args.overwrite_props or not prop_map:
                 print("  Updating properties from command-line arguments...")
@@ -209,22 +218,15 @@ def main():
                 export_chfem_inputs(final_grid, basename, voxel_size, mode, prop_map)
 
         # 4. Compute structure metrics directly from final_grid
-        print("  Computing structure metrics...")
-        structure_metrics = compute_structure_metrics(final_grid)
-
-        # Calculate advanced PoreSpy metrics if requested
-        if args.advanced_metrics:
-            adv_metrics = compute_advanced_metrics(
-                final_grid, voxel_size, filler_start_id=4, pbc_pad=args.pbc_pad
-            )
-            structure_metrics.update(adv_metrics)
-
-        metric_fields = structure_metrics_to_csv_fields(structure_metrics)
-
-        # Update the row with new metrics safely
-        for col_name, value in metric_fields.items():
-            if col_name in header:
-                row[header.index(col_name)] = value
+        if not binary_only:
+            metrics = compute_structure_metrics(final_grid)
+            if args.advanced_metrics:
+                metrics.update(compute_advanced_metrics(
+                    final_grid, voxel_size, filler_start_id=4, pbc_pad=args.pbc_pad
+                ))
+            for name, value in structure_metrics_to_csv_fields(metrics).items():
+                if name in header and value != "":
+                    row[header.index(name)] = value
 
         # 5. Execute Solvers
         comp_suffixes = ["xx", "yy", "zz", "yz", "zx", "xy"]
@@ -232,32 +234,19 @@ def main():
         if args.solver in ["chfem", "both"]:
             print(f"  Running chfem ({mode})...")
             log_file = f"{basename}_metrics.txt"
-            chfem_cmd = [
-                "chfem_exec",
-                f"{chfem_base}.nf",
-                f"{chfem_base}.raw",
-                "-m",
-                log_file,
-            ]
-            try:
-                subprocess.run(chfem_cmd)
-                res_diag, ctime = parse_chfem_log(log_file)
-                if res_diag[0] != "":
-                    if "chfem_Time_s" in header:
-                        row[header.index("chfem_Time_s")] = f"{ctime:.2f}"
-                    for i, suffix in enumerate(comp_suffixes):
-                        col_c = f"chfem_T{suffix}"
-                        if col_c in header:
-                            row[header.index(col_c)] = res_diag[i]
-            finally:
-                if cleanup_temp_chfem:
-                    for ext in (".raw", ".nf"):
-                        tmp_path = f"{chfem_base}{ext}"
-                        if os.path.exists(tmp_path):
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
+            with tempfile.TemporaryDirectory(dir=Path(basename).parent) as tmp:
+                if mode == "permeability":
+                    chfem_base = str(Path(tmp) / "mask")
+                    export_chfem_inputs(export_grid, chfem_base, voxel_size, mode,
+                                        {0: "0.0", 1: "1.0"})
+                cmd = ["chfem_exec", f"{chfem_base}.nf", f"{chfem_base}.raw", "-m", log_file]
+                res_diag, ctime = run_chfem(cmd, mode)
+            if "chfem_Time_s" in header:
+                row[header.index("chfem_Time_s")] = f"{ctime:.2f}"
+            for i, suffix in enumerate(comp_suffixes):
+                col_c = f"chfem_T{suffix}"
+                if col_c in header:
+                    row[header.index(col_c)] = res_diag[i]
 
         if args.solver in ["puma", "both"]:
             print(f"  Running puma ({mode})...")
@@ -265,39 +254,23 @@ def main():
                 puma_results, ptime = run_puma_elasticity(
                     final_grid, voxel_size, prop_map
                 )
-                if puma_results[0] is not None:
-                    if "puma_Time_s" in header:
-                        row[header.index("puma_Time_s")] = f"{ptime:.2f}"
-                    for i, suffix in enumerate(comp_suffixes):
-                        col_p = f"puma_T{suffix}"
-                        if col_p in header:
-                            row[header.index(col_p)] = puma_results[i]
-
             elif mode == "permeability":
                 puma_results, ptime = run_puma_permeability(
                     export_grid, voxel_size, solid_cutoff=(0, 0)
                 )
-                if puma_results[0] is not None:
-                    if "puma_Time_s" in header:
-                        row[header.index("puma_Time_s")] = f"{ptime:.2f}"
-                    for i, suffix in enumerate(comp_suffixes):
-                        col_p = f"puma_T{suffix}"
-                        if col_p in header:
-                            row[header.index(col_p)] = puma_results[i]
-
             else:
                 cond_map = {k: float(v.split()[0]) for k, v in prop_map.items()}
                 pkx, pky, pkz, ptime = run_puma_laplace(
                     final_grid, voxel_size, mode, cond_map
                 )
-                if pkx is not None:
-                    if "puma_Time_s" in header:
-                        row[header.index("puma_Time_s")] = f"{ptime:.2f}"
-                    puma_results = [pkx, pky, pkz, "", "", ""]
-                    for i, suffix in enumerate(comp_suffixes):
-                        col_p = f"puma_T{suffix}"
-                        if col_p in header:
-                            row[header.index(col_p)] = puma_results[i]
+                puma_results = [pkx, pky, pkz, "", "", ""]
+            validate_result(puma_results, mode, "puma")
+            if "puma_Time_s" in header:
+                row[header.index("puma_Time_s")] = f"{ptime:.2f}"
+            for i, suffix in enumerate(comp_suffixes):
+                col_p = f"puma_T{suffix}"
+                if col_p in header:
+                    row[header.index(col_p)] = puma_results[i]
 
         rows[row_idx] = row
 
