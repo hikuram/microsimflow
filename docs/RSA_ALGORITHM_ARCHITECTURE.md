@@ -33,7 +33,7 @@ To prevent combinatorial explosion and computational bottlenecks during high-vol
 
 | Step | Process | Implementation & Optimization Strategy |
 | --- | --- | --- |
-| **1** | **Pre-extract Dual Shells** | Both **Thick** ($R_{thick}$) and **Thin** ($R_{thin}$) shells are pre-calculated for the local stamp. $R_{thin}$ is automatically defined as $\lceil tunnel\_radius / 2 \rceil$ to ensure mid-gap connectivity. |
+| **1** | **Pre-extract Dual Shells** | The outer radius is `tunnel_radius`. The inner radius is `max(1, tunnel_radius - 1)`. [Exp 13](EXPERIMENTS_CATALOG.md#microstructure-checks) sets both radii explicitly to preserve physical distances across resolutions. |
 | **2** | **Geometry Caching** | Stamps and dual-shell offsets are cached and reused for up to 50 attempts to reduce CPU overhead. |
 | **3** | **Smart Sampling** | Sample candidate centers from the selected background phase (A, B or any). |
 | **4** | **Protrusion & Overlap Check** | <br>**Numba JIT** collision engine (`_check_and_place_fast`) evaluates boundaries and overlaps using C-level array indexing. |
