@@ -1,46 +1,69 @@
-# Output Data & CSV Reference
+# Output data and CSV reference
 
-## VTI Visualization Output
+## Files for one model
 
-Along with the CSV log, `microsimflow` generates a 3D visualization file in VTI format (`[basename].vti`) and a corresponding VTM wrapper for time-series/stretch evaluation in ParaView.
+For `--basename demo --stretch_ratios 1 1.004`, the two step prefixes are `demo_L1.00` and `demo_L1.004`. Each CSV `Basename` includes the stretch suffix. The table uses the first step as an example.
 
-By default, if the computational solvers are executed, the pipeline will automatically extract the resulting physical fields (e.g., pressure, temperature, stress) and embed them directly into the VTI file's `cell_data`. This allows you to seamlessly visualize both the microstructure's phase geometry and its physical response simultaneously.
+| File | Contents |
+| --- | --- |
+| `demo_build.log` | Shared background and placement information for this invocation |
+| `demo_L1.00.nf` | chfem text input with dimensions, voxel size, analysis type and properties |
+| `demo_L1.00.raw` | Headerless uint8 solver grid. In permeability mode, 0 is solid and 1 is fluid. Other modes retain phase IDs. |
+| `demo_L1.00.phases.raw` | Original permeability phase IDs, same shape and order as the solver grid |
+| `demo_L1.00.vti` | Phase grid with any imported chfem fields. Alternative writers use `.pv` or `.arrow`. |
+| `vtm/demo_L1.00.vtm`, `vtm/demo.pvd` | Relative links to VTI files for the stretches in the current invocation. Preserve the directory layout. |
+| `demo_L1.00_slice.png` | Central Z thumbnail. IDs 4 and higher share one color. |
+| `demo_L1.00_metrics.txt` | chfem output log when that solver runs successfully |
+| `demo_L1.00_gui.json` | Metadata added by Builder after successful execution. Standalone CLI runs omit this file. |
 
-> **Optional Control (`--vti_fields`):**
-> Embedding these fields can significantly increase the `.vti` file size. You can control this behavior using the `--vti_fields [on/off]` argument. Setting it to `off` will only export the structural `Phase` ID.
+The Builder cache adds a settings hash to the base name. It can be cleaned automatically. See [recovery and transfer](BUILDER.md#recover-or-transfer-work) for archival options.
 
-### Available Physical Fields in VTI
+### Read phase IDs
 
-Depending on the selected `--physics_mode`, the following fields are automatically mapped and embedded from the solver's binary outputs:
+The NF `%image_dimensions` line and CSV `Grid_Size` list X, Y, Z. NumPy reads the C-order bytes with X varying fastest. For a normal generated model, run this example from the directory containing `demo.csv` from the [README](../README.md#command-line).
 
-| Physics Mode | VTI Field Name | Type | chfem Output Binary | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| **All Modes** | `Phase` | Scalar | *(Generated Internally)* | Voxel-based structural phase ID |
-| **Permeability** | `Pressure` | Scalar | `[basename]_pressure_0.bin` | Fluid pressure distribution |
-| | `Velocity` | Vector | `[basename]_velocity_0.bin` | Fluid velocity vector (Vx, Vy, Vz) |
-| **Thermal** | `Temperature` | Scalar | `[basename]_temperature_0.bin` | Temperature distribution |
-| | `Heat_Flux` | Vector | `[basename]_heat_flux_0.bin` | Heat flux vector |
-| **Electrical** | `Potential` | Scalar | `[basename]_potential_0.bin` | Electric potential distribution |
-| | `Electric_Current` | Vector | `[basename]_electric_current_0.bin` | Electric current density vector |
-| **Mechanics** | `Displacement` | Vector | `[basename]_displacement_0.bin` | Displacement vector |
-| | `Stress` | Tensor | `[basename]_stress_0.bin` | Stress tensor (6 components: xx, yy, zz, yz, zx, xy) |
+```python
+import csv
+from pathlib import Path
+import numpy as np
 
-## CSV Output Reference
+with open("demo.csv", newline="", encoding="utf-8") as stream:
+    row = next(csv.DictReader(stream))
+nx, ny, nz = map(int, row["Grid_Size"].split("x"))
+ext = ".phases.raw" if row["Mode"] == "permeability" else ".raw"
+path = Path(row["Basename"] + ext)
+grid = np.fromfile(path, dtype=np.uint8).reshape(nz, ny, nx)
+print(grid.shape, np.unique(grid, return_counts=True))
+```
 
-The central CSV log is intended to be both machine-readable and easy to audit manually.
-Existing logs are upgraded in place when new structure-metric columns are added, and `--recalc`
-recomputes those fields directly from the saved voxel model.
+Append the extension to the full prefix. A generic suffix replacement can accidentally remove the decimal part of the stretch. IDs 0 and 1 denote polymers A and B, 2 the secondary interface, 3 the primary interface and 4 onward the filler stages. A legacy binary mask cannot recover these phase IDs.
+
+## VTI fields
+
+The structural `Phase` array contains cell data. During generation, the chfem backend can also export physical fields. The uppercase suffix identifies the applied loading direction. A lowercase suffix identifies a component of the response.
+
+| Mode | Example scalar field | Example derived field | Example component |
+| --- | --- | --- | --- |
+| Thermal | `Temperature_X` | `Heat_Flux_X_Norm` | `Heat_Flux_X_y` |
+| Electrical | `Potential_X` | `Electric_Current_X_Norm` | `Electric_Current_X_y` |
+| Mechanics | — | `Stress_X_VonMises`, `Displacement_X_Norm` | `Stress_X_yz` |
+| Permeability | `Pressure_X` | `Velocity_X_Norm` | `Velocity_X_z` |
+
+Use `--vti_fields norm` (default) for derived scalars, `components` for split components, `both` for both representations or `off` for geometry only. Available scalar fields such as pressure are retained in every enabled mode. Check the pipeline log if expected arrays are absent. PuMA-only runs do not populate these additional arrays.
+
+## CSV output reference
+
+`run_pipeline.py` appends by column name and can extend older headers. Existing rows receive empty cells for new columns. Repeated basenames can refer to files that have since been replaced. Keep a separate directory and CSV for independent studies.
 
 ### Core metadata columns
 
-* `Basename`: Prefix shared by `.raw`, `.nf`, `.vti`, and solver log files.
-* `Grid_Size`: Grid dimensions stored as `Nx x Ny x Nz`.
-* `Voxel_Size_m`: Physical edge length of one voxel in meters.
-* `BG_Type`: Background morphology recipe.
-* `Mode`: Physics mode used for the run (`thermal`, `electrical`, or `mechanics`).
-* `Solver`: Solver selection used for the run.
-* `Recipe`: Full filler recipe string passed from the CLI.
-* `Stretch_Ratio`, `Poisson_Ratio`: Deformation parameters for the current output state.
+- `Basename` and `Slice_Image` record the model prefix and thumbnail path.
+- `Grid_Size` gives the deformed dimensions. `Voxel_Size_m` gives the voxel edge length in meters.
+- `BG_Type`, `Base_Rotation`, `Recipe` and `Seed` describe the background, stage definitions and concrete random seed. Other settings such as feature size require the original command or exported script.
+- `Mode` selects thermal, electrical, mechanics or permeability. `Solver` records the original run selection. Recalculation may refresh only one backend.
+- `Stretch_Ratio`, `Stretch_Axis` and `Poisson_Ratio` describe deformation. The ratio at unit stretch has `N/A` in the Poisson column.
+- `Void_Phases` lists fluid phase IDs for permeability. Parse the CSV with a CSV reader because this cell can contain commas.
+- `Placement_Logs` summarizes processing stages and timings.
 
 ### Phase-fraction columns
 
@@ -68,9 +91,9 @@ meant to track conductive-network trends, not to reconstruct the exact RSA place
 
 These metrics evaluate the precise geometric and spatial distribution of the filler network. Because they rely on intensive 3D morphological operations (via `PoreSpy` and `scipy.ndimage`), they are only computed if the `--advanced_metrics` flag is passed.
 
-* `Specific_Surface_Area`: Total surface area of the filler phase per unit total volume. Influences Kapitza (interfacial) thermal resistance.
+* `Specific_Surface_Area`: Sum of measured region surface areas divided by their summed physical volume (1/m). Influences Kapitza (interfacial) thermal resistance.
 * `Mean_Sphericity`: Average sphericity of the individual filler particles or clusters. Useful for tracking agglomeration or particle deformation.
-* `Local_Thickness_Mean`: Average physical thickness of the filler network, calculated via the maximum inscribed sphere method. Computed with Periodic Boundary Condition (PBC) padding to prevent boundary underestimation.
+* `Local_Thickness_Mean`: Mean PoreSpy local-thickness value on filler voxels times the voxel size. Computed with Periodic Boundary Condition (PBC) padding to prevent boundary underestimation.
 * `Autocorrelation_Length`: The characteristic distance (in meters) at which the two-point correlation function drops to $1/e$ of the initial volume fraction. Represents the spatial clustering scale of the fillers.
 
 ### Solver result columns
@@ -78,9 +101,18 @@ These metrics evaluate the precise geometric and spatial distribution of the fil
 * `chfem_Time_s`, `puma_Time_s`: Solver wall time recorded by each backend.
 * `chfem_Txx` ... `chfem_Txy`: Homogenized tensor components from chfem.
 * `puma_Txx` ... `puma_Txy`: Homogenized tensor components from PuMA.
-  PuMA currently fills only the diagonal terms in this wrapper.
 
-### Optional control
+| Mode | chfem | PuMA |
+| --- | --- | --- |
+| Thermal or electrical | Three diagonal values | Three diagonal values |
+| Mechanics | Six diagonal stiffness entries | Six diagonal stiffness entries |
+| Permeability | Three diagonal values | Three diagonal values plus yz, zx and xy |
 
-* `--skip_structure_metrics`: Skip the lightweight structure-descriptor calculation.
-  The default behavior is to compute and export them for every run and every recalculation.
+Column order is xx, yy, zz, yz, zx, xy. In mechanics the last three entries are diagonal shear terms of a 6×6 matrix. Blank cells indicate unreported values. See [recalculation](USAGE_CLI.md#3-recalculation-mode) before comparing results after an override.
+
+### Interpreting missing and zero values
+
+- `--skip_structure_metrics` on generation writes zeros for the basic descriptors and skips the advanced calculation. Check the command before interpreting a zero as a measurement.
+- `--advanced_metrics` requests PoreSpy calculations. An unavailable metric is blank on generation. Recalculation preserves an earlier value if that metric is omitted or unavailable.
+- A legacy permeability mask retains previously recorded structure metrics. The two mask labels describe solid and fluid only.
+- The six-neighbor connectivity fraction measures cluster size. A large cluster need not span the cell in the loading direction.

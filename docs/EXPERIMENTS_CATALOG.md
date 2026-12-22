@@ -2,6 +2,18 @@
 
 We provide pre-defined scripts to run specific physical studies. Results are saved into automatically numbered directories, while metrics are aggregated into a central CSV file.
 
+## Choose an experiment path
+
+Use [Builder](BUILDER.md) for custom combinations of filler stages, fractions, seeds and stretches. The exported Python batch includes **all** queue rows and shares RSA placement across stretches within a recipe and seed. Run it from the project root. A new numbered directory separates the model files, while the configured CSV can still accumulate rows across runs.
+
+Use the scripts below for predefined sweeps. To inspect a small Exp 8 command set without launching the solvers, run
+
+```bash
+python exp/run_exp8_compare_spheres.py --dry-run --size 32 --seeds 42 --vfs 0.05 --radius 1
+```
+
+The dry run creates a numbered directory and skips aggregation. For a solver comparison, keep the geometry, seed, phase properties and boundary conditions fixed. Check the actual solver output and the number of valid pairs in the report. A failed invocation may leave no row for a requested case. See [validation](VALIDATION.md) before running a full series.
+
 ## Running Parameter Sweep Experiments
 
 ```bash
