@@ -203,86 +203,86 @@ def finalize_microstructure(comp_grid, tpms_grid, shell_count_grid=None, physics
     Integrate background matrix and filler phases.
     Evaluates overlaps to rigorously separate Primary interfaces (direct contact) 
     from Secondary interfaces (tunneling/Kapitza bridges) based on the target physics.
+
+    Mode-specific cleanup semantics:
+    - electrical / mechanics / permeability:
+        Applies sliver fill on the secondary interface and anchored spike/island
+        cleanup on the primary interface (reverted to the background matrix phase).
+    - thermal:
+        Prioritizes strict contact resistance penalties. Primary contact interfaces
+        (Bit 7 + PBC-aware EDT <= 1.5) are preserved without cleanup or filler
+        reassignment. Secondary interfaces (Kapitza bridges) receive anchored
+        spike/island cleanup only (no sliver fill).
     """
     final_grid = np.where(comp_grid > 0, comp_grid, tpms_grid).astype(np.uint8)
-
-    if physics_mode in ['electrical', 'mechanics', 'permeability'] and shell_count_grid is not None:
-        pure_shell_counts = shell_count_grid & 127
-        n_thick = pure_shell_counts % 16
-        n_thin = pure_shell_counts // 16
-        # Pure Dual-Radii Classification
-        primary_mask = (n_thin >= 2) & (final_grid < filler_start_id)
-        secondary_mask = (n_thin == 1) & (n_thick >= 2) & (final_grid < filler_start_id)
-        
-        overlap_mask = (shell_count_grid & 128) > 0
-        if np.any(overlap_mask):
-            struct_1voxel = generate_binary_structure(3, 1)
-            dilated_overlap = binary_dilation(overlap_mask, structure=struct_1voxel, iterations=contact_radius)
-            primary_mask |= (dilated_overlap & (final_grid < filler_start_id))
-
-        final_grid[secondary_mask] = secondary_inter_id
-        final_grid[primary_mask] = primary_inter_id
-
     filler_mask = (final_grid >= filler_start_id)
 
-    # --- Common Interface Cleanup ---
-    # 1) Polymer sliver fill
-    for _ in range(sliver_fill_iters):
-        before = np.count_nonzero(final_grid == secondary_inter_id)
-        final_grid = _fill_polymer_slivers(final_grid, target_id=secondary_inter_id)
-        after = np.count_nonzero(final_grid == secondary_inter_id)
-        if after == before:
-            break
-
-    # 2) Spike removal on interface only (Anchored by fillers to prevent bridge erosion)
-    original_interface_mask = (final_grid == primary_inter_id)
-    interface_mask = _remove_spikes_anchored(original_interface_mask, filler_mask, min_neighbors=spike_min_neighbors)
-
-    # 3) Small component cleanup (Anchored)
-    interface_mask = _cleanup_small_components_anchored(interface_mask, filler_mask, min_component_size=min_interface_component_size)
-
-    # Identify voxels removed during cleanup
-    removed_interface = original_interface_mask & (~interface_mask)
-
-    # Rebuild grid based on physics mode semantics
     if physics_mode in ['electrical', 'mechanics', 'permeability']:
+        if shell_count_grid is not None:
+            pure_shell_counts = shell_count_grid & 127
+            n_thick = pure_shell_counts % 16
+            n_thin = pure_shell_counts // 16
+            # Pure Dual-Radii Classification
+            primary_mask = (n_thin >= 2) & (final_grid < filler_start_id)
+            secondary_mask = (n_thin == 1) & (n_thick >= 2) & (final_grid < filler_start_id)
+
+            overlap_mask = (shell_count_grid & 128) > 0
+            if np.any(overlap_mask):
+                struct_1voxel = generate_binary_structure(3, 1)
+                dilated_overlap = binary_dilation(
+                    overlap_mask, structure=struct_1voxel, iterations=contact_radius
+                )
+                primary_mask |= (dilated_overlap & (final_grid < filler_start_id))
+
+            final_grid[secondary_mask] = secondary_inter_id
+            final_grid[primary_mask] = primary_inter_id
+
+        # --- Interface Cleanup (Electrical / Mechanics / Permeability) ---
+        # 1) Polymer sliver fill on secondary interface
+        for _ in range(sliver_fill_iters):
+            before = np.count_nonzero(final_grid == secondary_inter_id)
+            final_grid = _fill_polymer_slivers(final_grid, target_id=secondary_inter_id)
+            after = np.count_nonzero(final_grid == secondary_inter_id)
+            if after == before:
+                break
+
+        # 2) Spike removal on primary interface only (Anchored by fillers to prevent bridge erosion)
+        original_interface_mask = (final_grid == primary_inter_id)
+        interface_mask = _remove_spikes_anchored(
+            original_interface_mask, filler_mask, min_neighbors=spike_min_neighbors
+        )
+
+        # 3) Small component cleanup (Anchored)
+        interface_mask = _cleanup_small_components_anchored(
+            interface_mask, filler_mask, min_component_size=min_interface_component_size
+        )
+
+        # Revert removed primary interface voxels back to background polymer phase
+        removed_interface = original_interface_mask & (~interface_mask)
         writable_mask = (final_grid < filler_start_id)
         final_grid[removed_interface & writable_mask] = tpms_grid[removed_interface & writable_mask]
-        
-    elif physics_mode == 'thermal':
-        # Revert removed interface voxels to the prevalent adjacent filler ID
-        if np.any(removed_interface):
-            filler_ids = np.unique(final_grid[final_grid >= filler_start_id])
-            if len(filler_ids) == 0:
-                final_grid[removed_interface] = filler_start_id
-            elif len(filler_ids) == 1:
-                final_grid[removed_interface] = filler_ids[0]
-            else:
-                counts = []
-                for fid in filler_ids:
-                    c = convolve((final_grid == fid).astype(np.uint8), _NEIGHBOR6_KERNEL, mode="wrap")
-                    counts.append(c[removed_interface])
-                counts = np.array(counts)
-                best_idx = np.argmax(counts, axis=0)
-                final_grid[removed_interface] = filler_ids[best_idx]
 
+    elif physics_mode == 'thermal':
         # --- Evaluate Primary and Secondary Interfaces using Bitwise Flags ---
+        # Contact-penalty-first design:
+        #   - Primary contact zones (ID: 3) are kept as-is without cleanup or filler healing.
+        #   - Secondary Kapitza bridges (ID: 2) use anchored spike/island cleanup only (no sliver fill).
         if shell_count_grid is not None:
             # 1. Primary Interface (Core Overlap)
             # The overlap flag is stored in the highest bit (128).
             overlap_mask = (shell_count_grid & 128) > 0
-            
+
             if np.any(overlap_mask):
-                max_contact_thickness = 1.5 
-                
+                max_contact_thickness = 1.5
+
                 # --- PBC Padding for Accurate Distance Transform ---
-                # Wrap the domain in a torus-like manner before computing the distance 
+                # Wrap the domain in a torus-like manner before computing the distance
                 # to prevent boundary discontinuities.
                 pad_w = int(np.ceil(max_contact_thickness)) + 1
                 padded_overlap = np.pad(overlap_mask, pad_width=pad_w, mode='wrap')
-                
+
                 padded_distance = distance_transform_edt(padded_overlap)
-                
+
                 # Crop back to original dimensions
                 distance_grid = padded_distance[pad_w:-pad_w, pad_w:-pad_w, pad_w:-pad_w]
                 # -------------------------------------------------
@@ -296,16 +296,18 @@ def finalize_microstructure(comp_grid, tpms_grid, shell_count_grid=None, physics
             # Decode counters from bit partitions
             n_thick = pure_shell_counts % 16
             n_thin = pure_shell_counts // 16
-            
+
             # Dual-Radii logic: Must touch the Thin zone of at least one filler
             # and overlap the Thick zones of at least two fillers.
             raw_kapitza_mask = (final_grid < 2) & (n_thin >= 1) & (n_thick >= 2)
-            
-            cleaned_kapitza_mask = raw_kapitza_mask.copy()
-            
-            cleaned_kapitza_mask = _remove_spikes_anchored(cleaned_kapitza_mask, filler_mask, min_neighbors=spike_min_neighbors)
-            cleaned_kapitza_mask = _cleanup_small_components_anchored(cleaned_kapitza_mask, filler_mask, min_component_size=min_interface_component_size)
-            
+
+            cleaned_kapitza_mask = _remove_spikes_anchored(
+                raw_kapitza_mask, filler_mask, min_neighbors=spike_min_neighbors
+            )
+            cleaned_kapitza_mask = _cleanup_small_components_anchored(
+                cleaned_kapitza_mask, filler_mask, min_component_size=min_interface_component_size
+            )
+
             final_grid[cleaned_kapitza_mask] = secondary_inter_id
 
     return final_grid
@@ -420,8 +422,6 @@ def compute_advanced_metrics(final_grid, voxel_size, filler_start_id=4, pbc_pad=
         metrics['mean_sphericity'] = float(np.mean(sphericities)) if len(sphericities) > 0 else 0.0
     except Exception as e:
         print(f"    ! Warning: regionprops_3D failed: {e}")
-        metrics['specific_surface_area'] = 0.0
-        metrics['mean_sphericity'] = 0.0
 
     # --- 2. Local Thickness (with PBC padding) ---
     print(f"    - Computing Local Thickness (Applying PBC wrap padding: {pbc_pad} voxels)...")
@@ -437,7 +437,6 @@ def compute_advanced_metrics(final_grid, voxel_size, filler_start_id=4, pbc_pad=
         metrics['local_thickness_mean'] = float(np.mean(thk_vals)) * voxel_size if len(thk_vals) > 0 else 0.0
     except Exception as e:
         print(f"    ! Warning: Local thickness failed: {e}")
-        metrics['local_thickness_mean'] = 0.0
 
     # --- 3. Autocorrelation Length (with PBC padding) ---
     print(f"    - Computing Autocorrelation Length...")
@@ -459,7 +458,6 @@ def compute_advanced_metrics(final_grid, voxel_size, filler_start_id=4, pbc_pad=
         metrics['autocorrelation_length'] = float(corr_len)
     except Exception as e:
         print(f"    ! Warning: Autocorrelation length failed: {e}")
-        metrics['autocorrelation_length'] = 0.0
 
     print(f"  -> [PoreSpy] Extraction complete.")
     return metrics

@@ -1,4 +1,5 @@
 import csv
+import math
 import os
 import re
 
@@ -72,7 +73,6 @@ STRUCTURE_METRIC_COLUMNS = [
 def structure_metrics_to_csv_fields(metrics):
     """Format structure metrics for stable CSV output."""
     fields = {
-        # Using .get() for backwards compatibility and safety
         "Contact_Ratio": f"{metrics.get('contact_ratio', 0.0):.4f}",
         "Tunneling_Ratio": f"{metrics.get('tunneling_ratio', 0.0):.4f}",
         "Connectivity_Ratio": f"{metrics.get('connectivity_ratio', 0.0):.4f}",
@@ -84,32 +84,12 @@ def structure_metrics_to_csv_fields(metrics):
         "N_Conductive_Clusters": str(metrics.get('n_conductive_clusters', 0)),
     }
     
-def structure_metrics_to_csv_fields(metrics):
-    """Format structure metrics for stable CSV output."""
-    fields = {
-        "Contact_Ratio": f"{metrics.get('contact_ratio', 0.0):.4f}",
-        "Tunneling_Ratio": f"{metrics.get('tunneling_ratio', 0.0):.4f}",
-        "Connectivity_Ratio": f"{metrics.get('connectivity_ratio', 0.0):.4f}",
-        "N_Contact_Voxels": str(metrics.get('n_contact_voxels', 0)),
-        "N_Tunnel_Voxels": str(metrics.get('n_tunnel_voxels', 0)),
-        "N_Filler_Voxels": str(metrics.get('n_filler_voxels', 0)),
-        "N_Conductive_Candidate_Voxels": str(metrics.get('n_conductive_candidate_voxels', 0)),
-        "N_Largest_Cluster_Voxels": str(metrics.get('n_largest_cluster_voxels', 0)),
-        "N_Conductive_Clusters": str(metrics.get('n_conductive_clusters', 0)),
-    }
-    
-    # Optional advanced metrics formatting
-    if 'specific_surface_area' in metrics:
-        fields["Specific_Surface_Area"] = f"{metrics['specific_surface_area']:.4e}"
-        fields["Mean_Sphericity"] = f"{metrics['mean_sphericity']:.4f}"
-        fields["Local_Thickness_Mean"] = f"{metrics['local_thickness_mean']:.4e}"
-        fields["Autocorrelation_Length"] = f"{metrics['autocorrelation_length']:.4e}"
-    else:
-        fields["Specific_Surface_Area"] = ""
-        fields["Mean_Sphericity"] = ""
-        fields["Local_Thickness_Mean"] = ""
-        fields["Autocorrelation_Length"] = ""
-        
+    # A failed or omitted metric must not erase an earlier measurement.
+    for column in STRUCTURE_METRIC_COLUMNS[-4:]:
+        value = metrics.get(column.lower())
+        spec = ".4f" if column == "Mean_Sphericity" else ".4e"
+        fields[column] = format(value, spec) if value is not None and math.isfinite(value) else ""
+
     return fields
 
 

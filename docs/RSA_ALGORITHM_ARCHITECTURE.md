@@ -33,20 +33,36 @@ To prevent combinatorial explosion and computational bottlenecks during high-vol
 
 | Step | Process | Implementation & Optimization Strategy |
 | --- | --- | --- |
-| **1** | **Pre-extract Dual Shells** | Both **Thick** ($R_{thick}$) and **Thin** ($R_{thin}$) shells are pre-calculated for the local stamp. $R_{thin}$ is automatically defined as $\lceil tunnel\_radius / 2 \rceil$ to ensure mid-gap connectivity. |
+| **1** | **Pre-extract Dual Shells** | The outer radius is `tunnel_radius`. The inner radius is `max(1, tunnel_radius - 1)`. [Exp 13](EXPERIMENTS_CATALOG.md#microstructure-checks) sets both radii explicitly to preserve physical distances across resolutions. |
 | **2** | **Geometry Caching** | Stamps and dual-shell offsets are cached and reused for up to 50 attempts to reduce CPU overhead. |
-| **3** | **Smart Sampling** | Starting points are strictly sampled from valid Polymer A coordinates. |
+| **3** | **Smart Sampling** | Sample candidate centers from the selected background phase (A, B or any). |
 | **4** | **Protrusion & Overlap Check** | <br>**Numba JIT** collision engine (`_check_and_place_fast`) evaluates boundaries and overlaps using C-level array indexing. |
 | **5** | **Voxel Writing & Flagging** | Writes IDs and updates bitwise counters in the global `comp_grid` and `shell_count_grid`. |
 | **6** | **Placement Registry** | Logs kinematics and coordinates for downstream affine deformation (mechanical stretching). |
 
-#### Soft-Core Fallback (Hybrid Placement)
+### Phase selection and placement targets
+
+For each stage, `place_fillers_hybrid` uses the original background grid to choose candidate centers. Occupancy is checked separately against previously placed fillers.
+
+| `target_phase` | Candidate centers | Protrusion check |
+| --- | --- | --- |
+| `A` (default) | ID 0 | Count stamp voxels in ID 1 |
+| `B` | ID 1 | Count stamp voxels in ID 0 |
+| `any` | Uniform coordinates over all three dimensions | No phase restriction |
+
+A missing target phase skips the stage with a warning. The target increment is the integer part of the requested fraction times the **whole** grid size. A last accepted stamp can overshoot the target. For strict confinement at placement, use `protrusion_coef=0`. Subsequent deformation moves the background and fillers differently.
+
+In Hard-Core mode, `attraction_retries=N` allows up to N extra candidates per attempt when shells are available. The first valid candidate touching a shell wins. Otherwise the first valid candidate is used.
+
+For rigid fibers, irregular fibers, flakes and stacked flakes, the CLI converts X, Y and Z into unit vectors in array order (Z, Y, X). Positive kappa concentrates the fiber axis or flake normal around the specified direction. Negative kappa favors the perpendicular plane. Flexible fibers and agglomerates use their own geometry generators.
+
+### Soft-Core Fallback (Hybrid Placement)
 
 To achieve ultra-high volume fractions (VF) beyond the theoretical jamming limit of standard RSA, the algorithm employs a dynamic fallback mechanism:
 
 * **Hard-Core Mode (Default):** Fillers are placed with strict non-overlapping rules using the ultra-fast Numba JIT engine.
 * **Soft-Core Transition:** If the algorithm fails to find a valid placement after 500 consecutive attempts (`consecutive_fails > 500`), it automatically transitions to Soft-Core mode (`overlap_mode = True`).
-* **Best-of-N Overlap Minimization:** In Soft-Core mode, the algorithm samples multiple candidate locations (Best-of-N) and selects the one that causes the *least* amount of physical overlap. The overlapping voxels are rigorously tracked using **Bit 7 (Value 128)** in the `shell_count_grid` for downstream interface healing.
+* **Best-of-N Overlap Minimization:** In Soft-Core mode, the algorithm samples multiple candidate locations (Best-of-N) and selects the one that causes the *least* amount of physical overlap. The overlapping voxels are rigorously tracked using **Bit 7 (Value 128)** in the `shell_count_grid` for subsequent interface classification.
 
 
 -----
@@ -76,22 +92,23 @@ Instead of a simple counter, `shell_count_grid` (uint8) uses bit-partitioning to
 
 Once placement is complete, the bitwise data is decoded to construct physical interfaces: 
 
-| **Process** | **Thermal Mode** (Heat Conduction) | **Electrical / Mechanics Mode** (Conductivity / Stiffness) |
+| **Process** | **Thermal Mode** (Heat Conduction) | **Electrical / Mechanics / Permeability** |
 | --- | --- | --- |
 | **Primary Interface (ID: 3)**<br><br>*(Direct Contact)* | Extracts **Bit 7**. Applies a Distance Transform (threshold $\le 1.5$) to isolate thin contact resistance zones.  | Defined by **$n_{thin} \ge 2$** (1-voxel gap) OR an **expanded physical overlap** (Bit 7 dilated by `contact_radius`).  |
 | **Secondary Interface (ID: 2)**<br><br>*(Tunneling Bridge)* | Defined by **$n_{thin} \ge 1$ AND $n_{thick} \ge 2$**. This ensures bridges are slim and anchored to filler centers.  | Defined by **$n_{thin} = 1$ AND $n_{thick} \ge 2$**. Captures proximity bridges while excluding those already assigned as Primary.  |
 
 ### Robust Anchored Cleanup
 
-To stabilize solvers, a 3-stage anchored cleanup is applied. Unlike standard morphological filters, this logic treats **Fillers as anchors** to prevent the erosion of valid 1-voxel bridges: 
+To stabilize solvers while respecting mode-specific contact physics, cleanup treats **Fillers as anchors** so valid 1-voxel bridges are not eroded:
 
-1. **Sliver Fill:** 1-voxel polymer gaps trapped between filler and interface are converted to interface. 
-2. **Anchored Spike Removal:** Removes burrs with $< 2$ neighbors, where neighbors include both interface and filler voxels. 
-3. **Anchored Island Cleanup:** Eliminates floating interface voxels not connected to any network. 
+* **Electrical / Mechanics / Permeability Modes:**
+  1. **Sliver Fill (Secondary Interface, ID: 2):** 1-voxel polymer gaps sandwiched face-to-face between a secondary interface and a higher-ID phase are converted to secondary interface.
+  2. **Anchored Spike Removal (Primary Interface, ID: 3):** Removes burrs with fewer than `spike_min_neighbors` 6-neighbors (counting both primary interface and filler voxels as anchors).
+  3. **Anchored Island Cleanup (Primary Interface, ID: 3):** Eliminates floating primary interface voxels; removed voxels are reverted to the underlying background polymer phase (`tpms_grid`).
 
-
-**Self-Healing Interfaces (Thermal Mode):** 
-If the cleanup pipeline deletes a primary interface voxel, it creates a void in the conduction path. To prevent this, the Thermal mode utilizes a `Majority Filler Vote` (`np.argmax` over 6-neighbors) to intelligently reassign the deleted interface voxel to the most dominant adjacent filler ID.
+* **Thermal Mode (Contact Penalty Preservation):**
+  * **Primary Interface (ID: 3):** To strictly preserve direct contact thermal resistance penalties, primary contact voxels (`Bit 7` + PBC-aware EDT $\le 1.5$) are retained as-is without cleanup or filler reassignment.
+  * **Secondary Interface (ID: 2):** Applies **Anchored Spike Removal** and **Anchored Island Cleanup** only; **Sliver Fill is intentionally not applied** so trapped low-conductivity matrix voxels remain as thermal resistance.
 
 
 **PBC-Aware Distance Transform:**
@@ -101,7 +118,9 @@ To measure the direct contact thickness in Thermal mode accurately, the algorith
 
 ## 4. Percolation and Structure Analysis
 
-To evaluate the percolation threshold and conductivity networks of the generated microstructure, a high-performance graph analysis algorithm is implemented.
+The graph uses face-sharing neighbors with periodic wrapping. A high largest-cluster fraction can occur in a single compact cluster that does not span the cell. This descriptor alone establishes neither directional percolation nor effective conductivity. Edge and vertex contacts are excluded from this graph.
+
+In permeability runs, descriptors refer to the multiphase grid before conversion to the binary fluid mask. They do not measure pore connectivity.
 
 * **PBC-Aware Union-Find:** A Numba JIT-compiled algorithm (`label_pbc_6n_fast`) identifies connected conductive clusters using a 6-neighborhood structure. It strictly enforces Periodic Boundary Conditions (PBC), seamlessly wrapping connections across the grid boundaries.
 * **Metrics Extracted:**
@@ -148,7 +167,7 @@ graph TD
     %% ================= Phase 2 =================
     subgraph Ph2 [Phase 2: RSA Core Placement]
         direction TB
-        R1[Sample Valid Matrix Coordinate]:::process
+        R1["Sample center in A, B or any phase"]:::process
         Cache -.-> R1
         R1 --> R2{Numba JIT Fast Check<br/>Overlap & Protrusion}:::decision
         R2 -- "Fails > 500" --> R2a[Switch to Soft-Core<br/>Overlap Allowed]:::highlight
@@ -183,22 +202,21 @@ graph TD
         I1{Physics Mode?}:::decision
         
         I1 -- Thermal --> I2["Extract overlap Bit 128"]:::process
-        I2 --> I3["PBC-Aware EDT<br/>(Primary: d <= 1.5)"]:::process
+        I2 --> I3["PBC-Aware EDT<br/>(Primary: d <= 1.5, Preserved As-Is)"]:::process
         I3 --> I3a["Secondary:<br/>n_thin >= 1 & n_thick >= 2"]:::highlight
+        I3a --> I_Clean_T["Anchored Cleanup on Secondary Only<br/>(No Sliver Fill / No Primary Reassignment)"]:::highlight
         
-        I1 -- Electrical / Mechanics --> I5["Decode Bitwise Counters"]:::process
+        I1 -- Electrical / Mechanics / Permeability --> I5["Decode Bitwise Counters"]:::process
         I5 --> I6["Primary: n_thin >= 2<br/>or Dilated Bit 128"]:::highlight
         I6 --> I7["Secondary:<br/>n_thin == 1 & n_thick >= 2"]:::highlight
-        
-        I3a --> I_Clean["Anchored Cleanup<br/>(Bridges protected by Fillers)"]:::highlight
-        I7 --> I_Clean
-        I_Clean --> I_Heal["Majority Filler Vote<br/>(Thermal Path Healing)"]:::process
+        I7 --> I_Clean_E["Sliver Fill (Secondary) &<br/>Anchored Cleanup (Primary -> Matrix)"]:::highlight
     end
 
     D4 --> I1
     DC --> I1
     D1 -- No --> I1
-    I_Heal --> Ph5
+    I_Clean_T --> Ph5
+    I_Clean_E --> Ph5
 
     %% ================= Phase 5 =================
     subgraph Ph5 [Phase 5: Structure Analysis]

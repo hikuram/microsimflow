@@ -1,9 +1,9 @@
 import argparse
-import csv
 import glob
 import os
-import subprocess
+import secrets
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -35,12 +35,8 @@ from micro_builder import (
     render_deformed_fillers
 )
 
-from pipeline.io_csv import (
-    ensure_structure_metric_columns,
-    parse_chfem_log,
-    structure_metrics_to_csv_fields,
-    upgrade_existing_csv_log,
-)
+from pipeline.io_csv import structure_metrics_to_csv_fields
+from pipeline.model_io import append_result, run_chfem, stretch_token, validate_result
 from pipeline.solver_puma import run_puma_elasticity, run_puma_laplace, run_puma_permeability
 from pipeline.viz_export import (
     export_common_legend,
@@ -48,6 +44,30 @@ from pipeline.viz_export import (
     save_thumbnail_png,
     update_pvd_file,
 )
+
+def parse_mean_dir(raw_value):
+    """Parse mean_dir as an axis name (X/Y/Z with optional sign) or raw (Z,Y,X) vector."""
+    key = str(raw_value).strip().upper()
+    axis_map = {
+        "X": [0.0, 0.0, 1.0],
+        "+X": [0.0, 0.0, 1.0],
+        "-X": [0.0, 0.0, -1.0],
+        "Y": [0.0, 1.0, 0.0],
+        "+Y": [0.0, 1.0, 0.0],
+        "-Y": [0.0, -1.0, 0.0],
+        "Z": [1.0, 0.0, 0.0],
+        "+Z": [1.0, 0.0, 0.0],
+        "-Z": [-1.0, 0.0, 0.0],
+    }
+    if key in axis_map:
+        return axis_map[key]
+    parts = [float(x) for x in str(raw_value).split(",")]
+    if len(parts) != 3:
+        raise ValueError(
+            f"Invalid mean_dir '{raw_value}'. Use an axis name (X, Y, Z) or 3 comma-separated floats."
+        )
+    return parts
+
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -70,15 +90,20 @@ def parse_args():
     recipe_help = """Recipe for filler placement (required for new build).
 Format: type:volume_fraction:param1=val1:param2=val2...
 Available types and common parameters:
-  - flake        : radius, thickness
+  - flake        : radius, thickness, mean_dir, kappa
   - sphere       : radius
-  - rigidfiber   : length, radius
+  - rigidfiber   : length, radius, mean_dir, kappa
+  - irregfiber   : length, shape (bean|ellipse|c-shape), radius, ratio, mean_dir, kappa
   - flexfiber    : length, radius, max_bend_deg, max_total_bends
   - agglomerate  : num_fibers, length, radius, max_bend_deg, max_total_bends
-  - staggered    : radius, layer_thickness, min_layers, max_layers, max_offset_pct
-Optional param: 'prop=X' to override the physical property for this specific filler.
-Optional param: 'attraction_retries=N' to enable aggregation bias (default: 0).
-Example: --recipe "rigidfiber:0.05:length=60:radius=2:prop=500.0:attraction_retries=10" "flake:0.02:radius=15:thickness=2"
+  - staggered    : radius, layer_thickness, min_layers, max_layers, max_offset_pct, mean_dir, kappa
+Optional params:
+  - 'prop=X'               : override the physical property for this specific filler.
+  - 'protrusion_coef=C'    : protrusion tolerance coefficient into non-target phase (default: 0.0025).
+  - 'attraction_retries=N' : enable aggregation bias in Hard-Core mode (default: 0).
+  - 'target_phase=P'       : matrix phase to place fillers into: A (default), B, or any.
+  - 'mean_dir=V'           : orientation axis as axis name (X, Y, Z, -X, -Y, -Z) or raw (Z,Y,X) vector (e.g., 0,0,1).
+Example: --recipe "rigidfiber:0.05:length=60:radius=2:mean_dir=X:kappa=20:target_phase=A:prop=500.0" "flake:0.02:radius=15:thickness=2:target_phase=B"
 """
     group.add_argument("--recipe", nargs='+', help=recipe_help)
     parser.add_argument("--basename", type=str, default="model", help="Base filename for generated files (default: 'model').")
@@ -125,12 +150,10 @@ Example: --recipe "rigidfiber:0.05:length=60:radius=2:prop=500.0:attraction_retr
 def main():
     args = parse_args()
     
-    # --- Fix the generator if a seed is specified ---
-    if args.seed is not None:
-        set_random_seed(args.seed)
-        
-    # --- Pre-computation Setup ---
-    upgrade_existing_csv_log(args.csv_log)
+    if args.seed is None or args.seed < 0:
+        args.seed = secrets.randbits(31)
+    set_random_seed(args.seed)
+    print(f"Seed: {args.seed}")
 
     # Generate the common legend once before entering any loops
     export_common_legend()
@@ -244,7 +267,7 @@ def main():
                 opts[k] = v.replace('_', ' ')
             # --- Vector parsing for orientation control ---
             elif k == 'mean_dir':
-                opts[k] = [float(x) for x in v.split(',')]
+                opts[k] = parse_mean_dir(v)
             # ----------------------------------------------
             else: 
                 # Parse numeric values robustly, handling scientific notation (e.g., 1e-3)
@@ -262,8 +285,9 @@ def main():
         prop_map[current_filler_id] = opts.pop('prop', default_filler)
         protrusion_coef = opts.pop('protrusion_coef', 0.0025)
         
-        # Extract attraction_retries for the hybrid placement logic
+        # Extract attraction_retries and target_phase for the hybrid placement logic
         attraction_retries = opts.pop('attraction_retries', 0)
+        target_phase = opts.pop('target_phase', 'A')
         
         t_step = time.time()
         
@@ -278,7 +302,8 @@ def main():
             'shell_count_grid': shell_count_grid,
             'filler_id': current_filler_id,
             'tunnel_radius': args.tunnel_radius,
-            'placement_registry': placement_registry
+            'placement_registry': placement_registry,
+            'target_phase': target_phase,
         }
         
         if f_type == "flake":
@@ -348,7 +373,7 @@ def main():
         print(f"--- Processing Stretch Ratio: {stretch} ---")
         print(f"{'='*50}")
         
-        current_basename = f"{args.basename}_L{stretch:.2f}"
+        current_basename = f"{args.basename}_L{stretch_token(stretch)}"
         current_step_logs = step_logs.copy()
         t_def = time.time()
         
@@ -420,6 +445,7 @@ def main():
 
         metadata = {
             "Basename": current_basename,
+            "Seed": str(args.seed),
             "Grid_Size": f"{final_grid.shape[2]}x{final_grid.shape[1]}x{final_grid.shape[0]}",
             "Voxel_Size_m": str(args.voxel_size),
             "BG_Type": args.bg_type,
@@ -479,12 +505,14 @@ def main():
         
         # --- Binarization for permeability mode ---
         if args.physics_mode == 'permeability':
+            final_grid.tofile(f"{current_basename}.phases.raw")
             print(f"  -> Binarizing grid for permeability mode (Void phases: {args.void_phases})")
             export_grid = np.zeros_like(final_grid)
             for vp in args.void_phases:
                 export_grid[final_grid == vp] = 1
             export_prop_map = {0: "0.0", 1: "1.0"} 
         else:
+            Path(f"{current_basename}.phases.raw").unlink(missing_ok=True)
             export_grid = final_grid
             export_prop_map = prop_map
             
@@ -498,30 +526,22 @@ def main():
             if args.vti_fields != "off":
                 chfem_cmd.insert(3, "-e")
                 
-            subprocess.run(chfem_cmd)
-            
-            res_diag, ctime = parse_chfem_log(log_file)
-            if res_diag[0] != "":
-                chfem_time, chfem_results = f"{ctime:.2f}", res_diag
+            chfem_results, ctime = run_chfem(chfem_cmd, args.physics_mode)
+            chfem_time = f"{ctime:.2f}"
 
         if args.solver in ["puma", "both"]:
             if args.physics_mode == "mechanics":
                 puma_results, ptime = run_puma_elasticity(final_grid, args.voxel_size, prop_map)
-                if puma_results[0] is not None:
-                    puma_time = f"{ptime:.2f}"
         
             elif args.physics_mode == "permeability":
                 puma_results, ptime = run_puma_permeability(export_grid, args.voxel_size, solid_cutoff=(0, 0))
-                if puma_results[0] is not None:
-                    puma_time = f"{ptime:.2f}"
                     
             else:
                 cond_map = {k: float(v.split()[0]) for k, v in prop_map.items()}
                 pkx, pky, pkz, ptime = run_puma_laplace(final_grid, args.voxel_size, args.physics_mode, cond_map)
-                if pkx is not None:
-                    puma_time = f"{ptime:.2f}"
-                    # PuMA (Laplace) only provides 3 diagonal components
-                    puma_results = [pkx, pky, pkz, "", "", ""]
+                puma_results = [pkx, pky, pkz, "", "", ""]
+            validate_result(puma_results, args.physics_mode, "puma")
+            puma_time = f"{ptime:.2f}"
 
         # =====================================================================
         # --- Extract and embed physical fields into VTI ---
@@ -629,41 +649,38 @@ def main():
                 except OSError as e:
                     print(f"    - Failed to delete {b_file}: {e}")
 
-        file_exists = os.path.isfile(args.csv_log)
-        with open(args.csv_log, mode='a', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                # Header with universal T-notation and advanced metrics
-                writer.writerow([
-                    "Basename", "Grid_Size", "Voxel_Size_m", "BG_Type", "Base_Rotation", "Mode", "Solver", "Recipe", 
-                    "Stretch_Ratio", "Stretch_Axis", "Poisson_Ratio",
-                    "PolymerA_Frac", "PolymerB_Frac", "Secondary_Inter_Frac", "Primary_Inter_Frac", "Filler_Frac",
-                    "Contact_Ratio", "Tunneling_Ratio", "Connectivity_Ratio",
-                    "N_Contact_Voxels", "N_Tunnel_Voxels", "N_Filler_Voxels", "N_Conductive_Candidate_Voxels",
-                    "N_Largest_Cluster_Voxels", "N_Conductive_Clusters",
-                    "Specific_Surface_Area", "Mean_Sphericity", "Local_Thickness_Mean", "Autocorrelation_Length",
-                    "Placement_Logs", "Slice_Image",
-                    "chfem_Time_s", "chfem_Txx", "chfem_Tyy", "chfem_Tzz", "chfem_Tyz", "chfem_Tzx", "chfem_Txy",
-                    "puma_Time_s", "puma_Txx", "puma_Tyy", "puma_Tzz", "puma_Tyz", "puma_Tzx", "puma_Txy"
-                ])
-                
-            writer.writerow([
-                current_basename, f"{final_grid.shape[2]}x{final_grid.shape[1]}x{final_grid.shape[0]}", args.voxel_size, args.bg_type, args.base_rotation, args.physics_mode, args.solver, " ".join(args.recipe),
-                stretch, args.stretch_axis, args.poisson_ratio if stretch != 1.0 else "N/A",
-                f"{phase_stats['polymer_a_fraction']:.4f}",
-                f"{phase_stats['polymer_b_fraction']:.4f}",
-                f"{phase_stats['secondary_interface_fraction']:.4f}", 
-                f"{phase_stats['primary_interface_fraction']:.4f}", 
-                f"{phase_stats['filler_total_fraction']:.4f}",
-                metric_fields["Contact_Ratio"], metric_fields["Tunneling_Ratio"], metric_fields["Connectivity_Ratio"],
-                metric_fields["N_Contact_Voxels"], metric_fields["N_Tunnel_Voxels"], metric_fields["N_Filler_Voxels"],
-                metric_fields["N_Conductive_Candidate_Voxels"], metric_fields["N_Largest_Cluster_Voxels"], metric_fields["N_Conductive_Clusters"],
-                metric_fields.get("Specific_Surface_Area", ""), metric_fields.get("Mean_Sphericity", ""), metric_fields.get("Local_Thickness_Mean", ""), metric_fields.get("Autocorrelation_Length", ""),
-                " | ".join(current_step_logs),
-                slice_filename,
-                chfem_time, *chfem_results,
-                puma_time, *puma_results
-            ])
+        columns = [
+            "Basename", "Grid_Size", "Voxel_Size_m", "BG_Type", "Base_Rotation", "Mode", "Solver", "Recipe",
+            "Stretch_Ratio", "Stretch_Axis", "Poisson_Ratio",
+            "PolymerA_Frac", "PolymerB_Frac", "Secondary_Inter_Frac", "Primary_Inter_Frac", "Filler_Frac",
+            "Contact_Ratio", "Tunneling_Ratio", "Connectivity_Ratio",
+            "N_Contact_Voxels", "N_Tunnel_Voxels", "N_Filler_Voxels", "N_Conductive_Candidate_Voxels",
+            "N_Largest_Cluster_Voxels", "N_Conductive_Clusters",
+            "Specific_Surface_Area", "Mean_Sphericity", "Local_Thickness_Mean", "Autocorrelation_Length",
+            "Placement_Logs", "Slice_Image",
+            "chfem_Time_s", "chfem_Txx", "chfem_Tyy", "chfem_Tzz", "chfem_Tyz", "chfem_Tzx", "chfem_Txy",
+            "puma_Time_s", "puma_Txx", "puma_Tyy", "puma_Tzz", "puma_Tyz", "puma_Tzx", "puma_Txy",
+            "Seed", "Void_Phases",
+        ]
+        values = [
+            current_basename, f"{final_grid.shape[2]}x{final_grid.shape[1]}x{final_grid.shape[0]}", args.voxel_size, args.bg_type, args.base_rotation, args.physics_mode, args.solver, " ".join(args.recipe),
+            stretch, args.stretch_axis, args.poisson_ratio if stretch != 1.0 else "N/A",
+            f"{phase_stats['polymer_a_fraction']:.4f}",
+            f"{phase_stats['polymer_b_fraction']:.4f}",
+            f"{phase_stats['secondary_interface_fraction']:.4f}",
+            f"{phase_stats['primary_interface_fraction']:.4f}",
+            f"{phase_stats['filler_total_fraction']:.4f}",
+            metric_fields["Contact_Ratio"], metric_fields["Tunneling_Ratio"], metric_fields["Connectivity_Ratio"],
+            metric_fields["N_Contact_Voxels"], metric_fields["N_Tunnel_Voxels"], metric_fields["N_Filler_Voxels"],
+            metric_fields["N_Conductive_Candidate_Voxels"], metric_fields["N_Largest_Cluster_Voxels"], metric_fields["N_Conductive_Clusters"],
+            metric_fields.get("Specific_Surface_Area", ""), metric_fields.get("Mean_Sphericity", ""), metric_fields.get("Local_Thickness_Mean", ""), metric_fields.get("Autocorrelation_Length", ""),
+            " | ".join(current_step_logs),
+            slice_filename,
+            chfem_time, *chfem_results,
+            puma_time, *puma_results,
+            args.seed, ",".join(map(str, args.void_phases)) if args.physics_mode == "permeability" else "",
+        ]
+        append_result(args.csv_log, columns, values)
 
 if __name__ == "__main__":
     main()

@@ -561,48 +561,63 @@ def calculate_protrusion_limit(filler_voxels, total_voxels, half_protrusion_vol_
 # Optimized Core Routine for RSA Placement
 # ==========================================
 
+def _normalize_target_phase(target_phase):
+    """Normalize target_phase specifier to 'A', 'B', or 'any'."""
+    key = str(target_phase).strip().lower()
+    if key in ("a", "0", "phase_a", "phasea"):
+        return "A"
+    if key in ("b", "1", "phase_b", "phaseb"):
+        return "B"
+    if key in ("any", "both", "all"):
+        return "any"
+    raise ValueError(
+        f"Invalid target_phase '{target_phase}'. Expected one of: 'A', 'B', 'any'."
+    )
+
+
 @njit
-def _check_and_place_fast(comp_grid, tpms_grid, cz, cy, cx, 
-                          stamp_offsets, stamp_vals, current_protrusion_limit, 
-                          filler_id):
+def _check_and_place_fast(comp_grid, tpms_grid, cz, cy, cx,
+                          stamp_offsets, stamp_vals, current_protrusion_limit,
+                          filler_id, forbidden_phase=1):
     """
     Numba-optimized JIT compiled function. (Strictly for Hardcore mode)
     Performs boundary checks, strict collision detection (early exit), and voxel writing.
     """
     shape_z, shape_y, shape_x = comp_grid.shape
     num_coords = stamp_offsets.shape[0]
-    
-    # 1. Protrusion Check (Pre-calculate number of voxels extending into Phase B)
-    protrusion_count = 0
-    for i in range(num_coords):
-        tz = (stamp_offsets[i, 0] + cz) % shape_z
-        ty = (stamp_offsets[i, 1] + cy) % shape_y
-        tx = (stamp_offsets[i, 2] + cx) % shape_x
-        
-        if tpms_grid[tz, ty, tx] == 1:
-            protrusion_count += 1
-            
-    # Abort if protrusion exceeds the allowable limit
-    if protrusion_count > num_coords * current_protrusion_limit:
-        return False
-        
+
+    # 1. Protrusion Check (Pre-calculate number of voxels extending into the non-target phase)
+    if forbidden_phase >= 0:
+        protrusion_count = 0
+        for i in range(num_coords):
+            tz = (stamp_offsets[i, 0] + cz) % shape_z
+            ty = (stamp_offsets[i, 1] + cy) % shape_y
+            tx = (stamp_offsets[i, 2] + cx) % shape_x
+
+            if tpms_grid[tz, ty, tx] == forbidden_phase:
+                protrusion_count += 1
+
+        # Abort if protrusion exceeds the allowable limit
+        if protrusion_count > num_coords * current_protrusion_limit:
+            return False
+
     # 2. Overlap Check (Strict Early Exit for Hardcore)
     for i in range(num_coords):
         tz = (stamp_offsets[i, 0] + cz) % shape_z
         ty = (stamp_offsets[i, 1] + cy) % shape_y
         tx = (stamp_offsets[i, 2] + cx) % shape_x
         if comp_grid[tz, ty, tx] >= 2:
-            return False # Immediate failure upon collision
-                
+            return False  # Immediate failure upon collision
+
     # 3. Write operation (Guaranteed to succeed at this point)
     for i in range(num_coords):
         tz = (stamp_offsets[i, 0] + cz) % shape_z
         ty = (stamp_offsets[i, 1] + cy) % shape_y
         tx = (stamp_offsets[i, 2] + cx) % shape_x
-        
+
         current_val = comp_grid[tz, ty, tx]
         new_val = stamp_vals[i]
-        
+
         # Only write filler_id where space is empty (to protect existing VF).
         if current_val < 2 and new_val > 0:
             comp_grid[tz, ty, tx] = new_val
@@ -611,8 +626,9 @@ def _check_and_place_fast(comp_grid, tpms_grid, cz, cy, cx,
 
 
 @njit
-def _check_validity_and_shell_contact_fast(comp_grid, tpms_grid, shell_count_grid, cz, cy, cx, 
-                                           stamp_offsets, current_protrusion_limit):
+def _check_validity_and_shell_contact_fast(comp_grid, tpms_grid, shell_count_grid, cz, cy, cx,
+                                           stamp_offsets, current_protrusion_limit,
+                                           forbidden_phase=1):
     """
     Numba-optimized JIT compiled function.
     Checks validity (protrusion and hardcore overlap) and evaluates shell contact for attraction bias.
@@ -620,56 +636,58 @@ def _check_validity_and_shell_contact_fast(comp_grid, tpms_grid, shell_count_gri
     """
     shape_z, shape_y, shape_x = comp_grid.shape
     num_coords = stamp_offsets.shape[0]
-    
+
     protrusion_count = 0
     has_shell_contact = False
-    
+
     for i in range(num_coords):
         tz = (stamp_offsets[i, 0] + cz) % shape_z
         ty = (stamp_offsets[i, 1] + cy) % shape_y
         tx = (stamp_offsets[i, 2] + cx) % shape_x
-        
-        if tpms_grid[tz, ty, tx] == 1:
+
+        if forbidden_phase >= 0 and tpms_grid[tz, ty, tx] == forbidden_phase:
             protrusion_count += 1
-            
+
         # 1. Overlap Check (Strict Early Exit for Hardcore)
         if comp_grid[tz, ty, tx] >= 2:
-            return False, False 
-            
+            return False, False
+
         # 2. Shell Contact Check (Lower 7 bits > 0 means attraction zone)
         if (shell_count_grid[tz, ty, tx] & 127) > 0:
             has_shell_contact = True
-            
+
     # Protrusion limit check
-    if protrusion_count > num_coords * current_protrusion_limit:
+    if forbidden_phase >= 0 and protrusion_count > num_coords * current_protrusion_limit:
         return False, False
-        
+
     return True, has_shell_contact
 
 
 @njit
-def _evaluate_overlap_softcore_fast(comp_grid, tpms_grid, cz, cy, cx, 
-                                    stamp_offsets, current_protrusion_limit):
+def _evaluate_overlap_softcore_fast(comp_grid, tpms_grid, cz, cy, cx,
+                                    stamp_offsets, current_protrusion_limit,
+                                    forbidden_phase=1):
     """
     Numba-optimized JIT compiled function for Softcore evaluation (Best-of-N).
     Returns -1 if protrusion limit is exceeded, otherwise returns the number of overlapping voxels.
     """
     shape_z, shape_y, shape_x = comp_grid.shape
     num_coords = stamp_offsets.shape[0]
-    
+
     # 1. Protrusion Check
-    protrusion_count = 0
-    for i in range(num_coords):
-        tz = (stamp_offsets[i, 0] + cz) % shape_z
-        ty = (stamp_offsets[i, 1] + cy) % shape_y
-        tx = (stamp_offsets[i, 2] + cx) % shape_x
-        
-        if tpms_grid[tz, ty, tx] == 1:
-            protrusion_count += 1
-            
-    if protrusion_count > num_coords * current_protrusion_limit:
-        return -1 # Failed protrusion check
-        
+    if forbidden_phase >= 0:
+        protrusion_count = 0
+        for i in range(num_coords):
+            tz = (stamp_offsets[i, 0] + cz) % shape_z
+            ty = (stamp_offsets[i, 1] + cy) % shape_y
+            tx = (stamp_offsets[i, 2] + cx) % shape_x
+
+            if tpms_grid[tz, ty, tx] == forbidden_phase:
+                protrusion_count += 1
+
+        if protrusion_count > num_coords * current_protrusion_limit:
+            return -1  # Failed protrusion check
+
     # 2. Count Overlaps
     overlap_count = 0
     for i in range(num_coords):
@@ -678,7 +696,7 @@ def _evaluate_overlap_softcore_fast(comp_grid, tpms_grid, cz, cy, cx,
         tx = (stamp_offsets[i, 2] + cx) % shape_x
         if comp_grid[tz, ty, tx] >= 2:
             overlap_count += 1
-            
+
     return overlap_count
 
 
@@ -712,16 +730,49 @@ def place_fillers_hybrid(comp_grid, tpms_grid, filler_func, kwargs, target_vol_f
                          attraction_retries=0,
                          protrusion_coef=0.0025, log_file=None,
                          physics_mode='thermal', shell_count_grid=None,
-                         filler_id=4, tunnel_radius=3, placement_registry=None):
+                         filler_id=4, tunnel_radius=3, placement_registry=None,
+                         target_phase='A'):
     
     shape = comp_grid.shape
     total_voxels = comp_grid.size
     target_voxels = int(total_voxels * target_vol_frac)
-    
-    valid_z, valid_y, valid_x = np.where(tpms_grid == 0)
-    num_valid_coords = len(valid_z)
+    phase_mode = _normalize_target_phase(target_phase)
+
+    if phase_mode == 'A':
+        valid_z, valid_y, valid_x = np.where(tpms_grid == 0)
+        num_valid_coords = len(valid_z)
+        forbidden_phase = 1
+    elif phase_mode == 'B':
+        valid_z, valid_y, valid_x = np.where(tpms_grid == 1)
+        num_valid_coords = len(valid_z)
+        forbidden_phase = 0
+    else:  # 'any'
+        valid_z = valid_y = valid_x = None
+        num_valid_coords = total_voxels
+        forbidden_phase = -1
+
+    def _sample_candidate_coord():
+        if phase_mode == 'any':
+            return (
+                int(builder.rng.integers(0, shape[0])),
+                int(builder.rng.integers(0, shape[1])),
+                int(builder.rng.integers(0, shape[2])),
+            )
+        idx = builder.rng.integers(0, num_valid_coords)
+        return valid_z[idx], valid_y[idx], valid_x[idx]
 
     placed_voxels = np.sum(comp_grid >= 2)
+    if num_valid_coords == 0:
+        warn_text = (
+            f"\n[{desc or filler_func.__name__}] skipped placement: "
+            f"no voxels available for target_phase='{phase_mode}'.\n"
+        )
+        print(warn_text)
+        if log_file:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(warn_text)
+        return placed_voxels
+
     initial_placed = placed_voxels
     attempts = 0
     consecutive_fails = 0
@@ -805,12 +856,11 @@ def place_fillers_hybrid(comp_grid, tpms_grid, filler_func, kwargs, target_vol_f
                     
                     # Retry up to attraction_retries times, but it only counts as one global attempt
                     for _ in range(attraction_retries + 1):
-                        idx = builder.rng.integers(0, num_valid_coords)
-                        cand_z, cand_y, cand_x = valid_z[idx], valid_y[idx], valid_x[idx]
+                        cand_z, cand_y, cand_x = _sample_candidate_coord()
                         
                         is_valid, shell_contact = _check_validity_and_shell_contact_fast(
-                            comp_grid, tpms_grid, shell_count_grid, cand_z, cand_y, cand_x, 
-                            stamp_offsets, current_protrusion_limit
+                            comp_grid, tpms_grid, shell_count_grid, cand_z, cand_y, cand_x,
+                            stamp_offsets, current_protrusion_limit, forbidden_phase
                         )
                         
                         if is_valid:
@@ -827,13 +877,12 @@ def place_fillers_hybrid(comp_grid, tpms_grid, filler_func, kwargs, target_vol_f
                         success = True
                 else:
                     # --- Original Hardcore Mode: Ultra-fast single random pick and strict placement ---
-                    idx = builder.rng.integers(0, num_valid_coords)
-                    cz, cy, cx = valid_z[idx], valid_y[idx], valid_x[idx]
+                    cz, cy, cx = _sample_candidate_coord()
 
                     success = _check_and_place_fast(
-                        comp_grid, tpms_grid, cz, cy, cx, 
-                        stamp_offsets, stamp_vals, current_protrusion_limit, 
-                        filler_id
+                        comp_grid, tpms_grid, cz, cy, cx,
+                        stamp_offsets, stamp_vals, current_protrusion_limit,
+                        filler_id, forbidden_phase
                     )
                 
             else:
@@ -843,12 +892,11 @@ def place_fillers_hybrid(comp_grid, tpms_grid, filler_func, kwargs, target_vol_f
                 
                 # Sample 3 candidates
                 for _ in range(3):
-                    idx = builder.rng.integers(0, num_valid_coords)
-                    cand_z, cand_y, cand_x = valid_z[idx], valid_y[idx], valid_x[idx]
+                    cand_z, cand_y, cand_x = _sample_candidate_coord()
                     
                     score = _evaluate_overlap_softcore_fast(
-                        comp_grid, tpms_grid, cand_z, cand_y, cand_x, 
-                        stamp_offsets, current_protrusion_limit
+                        comp_grid, tpms_grid, cand_z, cand_y, cand_x,
+                        stamp_offsets, current_protrusion_limit, forbidden_phase
                     )
                     
                     # -1 means protrusion failed. Valid score implies acceptable boundary conditions
